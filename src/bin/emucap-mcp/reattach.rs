@@ -27,7 +27,7 @@ pub(crate) fn make_reattach(
         }
     };
     let store = RuntimeStore::discover().ok();
-    let mut last_error: Option<String> = None;
+    let mut last_error: Option<String>;
     loop {
         match tools::status(link) {
             Ok(ToolOutput::Json(status))

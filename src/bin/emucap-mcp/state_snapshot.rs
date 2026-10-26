@@ -67,9 +67,11 @@ pub async fn save(
                 elapsed += 1;
                 if let Some(token) = context.meta.get_progress_token() {
                     let note = ProgressNotificationParam::new(token, elapsed as f64).with_message("Saving snapshot");
-                    if !matches!(tokio::time::timeout(Duration::from_secs(1), context.peer.notify_progress(note)).await, Ok(Ok(()))) {
-                        cancellation.cancel(); cancelled = true;
-                    }
+                    // Progress is advisory: a slow or absent client never cancels the save.
+                    let peer = context.peer.clone();
+                    tokio::spawn(async move {
+                        let _ = peer.notify_progress(note).await;
+                    });
                 }
             }
         }
