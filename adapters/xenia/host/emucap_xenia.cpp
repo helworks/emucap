@@ -3,8 +3,14 @@
 // build.sh copies this file into the Xenia work tree (src/xenia/app/emucap) and applies the hook
 // edits: the command processor calls the swap hook after every XE_SWAP packet (the guest VdSwap,
 // right after IssueSwap refreshed the guest output image), and the input system asks the pad hook
-// for user 0 before it consults its drivers. A frozen stop parks the command processor thread at
-// the swap and suspends every guest thread the way Xenia's debugger pause does.
+// for user 0 before it consults its drivers.
+//
+// In deterministic mode (apply-det-hooks.py, EMUCAP_XENIA_DETERMINISTIC, set by the wrapper) a
+// guest thread that kicks the ring waits until the command processor has executed it, so at a
+// swap boundary the kicking guest thread is blocked at a fixed point of its own execution and the
+// frozen stop needs no thread suspension. The main thread parks before its first instruction for a
+// controlled start. Outside deterministic mode a frozen stop suspends every guest thread the way
+// Xenia's debugger pause does.
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -13,6 +19,7 @@
 #include "emucap_producer.h"
 
 #include "xenia/apu/audio_system.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/mutex.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/thread_state.h"
@@ -49,6 +56,9 @@ extern void (*g_emucap_swap_hook)();
 namespace hid {
 extern bool (*g_emucap_pad_hook)(uint32_t user_index, uint16_t* buttons);
 }  // namespace hid
+namespace kernel {
+extern void (*g_emucap_thread_entry_hook)();
+}  // namespace kernel
 }  // namespace xe
 
 namespace {
@@ -201,25 +211,29 @@ public:
 		}
 		return true;
 	}
-	bool controlled_start() const override { return false; }
-	// Stop every guest thread the way Emulator::Pause() does, without pausing the command
-	// processor (the calling thread, parked at the swap) or the audio system (its Pause() waits
-	// for the audio worker, which can itself be waiting on a guest thread). Audio worker threads
-	// that run guest callbacks are guest-suspendable threads and stop with the rest.
+	// The controlled start parks the main thread before its first guest instruction; it needs the
+	// deterministic mode, in which nothing else runs guest code before then.
+	bool controlled_start() const override { return xe::Clock::emucap_deterministic(); }
+	// Deterministic mode: the guest thread that kicked the ring is blocked until the command
+	// processor (the calling thread, parked at the swap) finishes, and at the controlled start the
+	// main thread is the parked thread itself, so there is nothing to suspend.
+	//
+	// Otherwise stop every guest thread the way Emulator::Pause() does, without pausing the
+	// command processor or the audio system (its Pause() waits for the audio worker, which can
+	// itself be waiting on a guest thread). Audio worker threads that run guest callbacks are
+	// guest-suspendable threads and stop with the rest.
 	void halt() override {
+		if (xe::Clock::emucap_deterministic()) return;
 		auto* emu = emulator();
 		if (!emu || !suspended_.empty()) return;
 		auto* kernel = emu->kernel_state();
-		// Hold the global critical region so no thread is suspended inside it; a guest thread can
-		// hold it briefly, so retry instead of blocking the command processor indefinitely.
+		// Hold the global critical region so no thread is suspended inside it. A guest thread can
+		// hold it briefly; the stop waits for it with no time limit, so a frozen stop always
+		// suspends every guest thread (never a partial stop).
 		auto lock = xe::global_critical_region::TryAcquire();
-		for (int i = 0; i < 2000 && !lock.owns_lock(); i++) {
+		while (!lock.owns_lock()) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			lock = xe::global_critical_region::TryAcquire();
-		}
-		if (!lock.owns_lock()) {
-			std::fprintf(stderr, "emucap-xenia: global critical region busy; frozen stop without guest thread suspension\n");
-			return;
 		}
 		auto threads = kernel->object_table()->GetObjectsByType<xe::kernel::XThread>(
 			xe::kernel::XObject::Type::Thread);
@@ -239,8 +253,14 @@ public:
 	}
 	void extend_hello(Json& hello) const override {
 		Json notes = Json::object();
-		notes.set("frames", Json("step counts guest VdSwap packets executed by the command processor; guest threads run on host threads between them, so frame contents are not repeatable"));
-		notes.set("frozen", Json("a frozen stop parks the command processor at the swap and suspends every guest thread (Xenia's debugger pause)"));
+		if (xe::Clock::emucap_deterministic()) {
+			notes.set("frames", Json("step counts guest VdSwap packets executed by the command processor; guest time is emulated (mftb, KeQuery*, sleeps, 1/60 s per swap) and the guest waits for the command processor at every ring kick"));
+			notes.set("frozen", Json("a frozen stop parks the command processor at the swap while the kicking guest thread waits for it; a controlled start parks the main thread before its first instruction"));
+			notes.set("determinism", Json("repeatable for titles whose guest code runs on one guest thread at a time; concurrently runnable guest threads still run on host threads"));
+		} else {
+			notes.set("frames", Json("step counts guest VdSwap packets executed by the command processor; guest threads run on host threads between them, so frame contents are not repeatable"));
+			notes.set("frozen", Json("a frozen stop parks the command processor at the swap and suspends every guest thread (Xenia's debugger pause)"));
+		}
 		notes.set("savestates", Json("unavailable: Xenia's experimental savestates step guest threads to safe points with the stack walker, which is unimplemented on POSIX"));
 		notes.set("screenshot", Json("guest output image of the last swap (Vulkan presenter capture)"));
 		notes.set("input", Json("XInput gamepad, user 0; Xenia's own input drivers are bypassed for user 0"));
@@ -259,6 +279,10 @@ std::unique_ptr<emucap_producer::Producer> g_producer;
 
 void swap_hook() {
 	if (g_producer) g_producer->boundary();
+}
+
+void thread_entry_hook() {
+	if (g_producer) g_producer->entry();
 }
 
 bool pad_hook(uint32_t user_index, uint16_t* buttons) {
@@ -282,6 +306,7 @@ struct AutoStart {
 		}
 		g_pad_engaged = true;
 		xe::gpu::g_emucap_swap_hook = swap_hook;
+		xe::kernel::g_emucap_thread_entry_hook = thread_entry_hook;
 		xe::hid::g_emucap_pad_hook = pad_hook;
 	}
 } g_autostart;

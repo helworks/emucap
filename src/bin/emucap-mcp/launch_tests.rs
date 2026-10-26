@@ -3748,6 +3748,7 @@ fn start_frozen_plan(file: &str, system: &str, nds_backend: Option<crate::args::
 fn controlled_start_adapters_advertise_and_default_start_frozen() {
     for (file, system, backend, adapter) in [
         ("game.z64", "n64", None, "mupen64plus"),
+        ("game.xex", "x360", None, "xenia"),
         ("game.elf", "dc", None, "flycast"),
         ("game.gcm", "gamecube", None, "dolphin"),
         ("game.iso", "wii", None, "dolphin"),
@@ -3784,7 +3785,6 @@ fn hosts_without_a_controlled_start_neither_advertise_nor_default_it() {
         ("game.wuhb", "wiiu", "cemu"),
         ("game.vpk", "psvita", "vita3k"),
         ("game.self", "ps3", "rpcs3"),
-        ("game.xex", "x360", "xenia"),
         ("game.pbp", "psp", "ppsspp"),
         ("game.nds", "nds", "desmume_nds"),
     ] {

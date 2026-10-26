@@ -25,6 +25,9 @@ HOME_DIR="${EMUCAP_GENERATION_HOME:-$PWD}"
 STORAGE="$HOME_DIR/xenia"
 mkdir -p "$STORAGE/content" "$STORAGE/cache"
 cd "$HOME_DIR"
+# Deterministic mode (apply-det-hooks.py): emulated guest time, synchronous command processor,
+# controlled start. EMUCAP_XENIA_DETERMINISTIC=0 runs Xenia's host-timed behaviour instead.
+export EMUCAP_XENIA_DETERMINISTIC="${EMUCAP_XENIA_DETERMINISTIC:-1}"
 exec "$XENIA" \
   --storage_root="$STORAGE" --content_root="$STORAGE/content" --cache_root="$STORAGE/cache" \
   --gpu=vulkan --apu=nop --hid=nop --discord=false --mute=true \

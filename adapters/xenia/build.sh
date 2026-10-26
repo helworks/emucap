@@ -42,7 +42,7 @@ mkdir -p "$SRC/src/xenia/app/emucap"
 cp "$HERE"/host/*.cpp "$HERE"/host/*.h "$HERE/../_common/emucap_producer.h" \
   "$HERE/../_common/emucap_producer.cpp" "$HERE/../_common/emucap_front_auth.h" "$SRC/src/xenia/app/emucap/"
 printf '#define EMUCAP_BUILD_ID "%s"\n' "$BUILD_ID" >"$SRC/src/xenia/app/emucap/emucap_build_id.h"
-(cd "$SRC" && python3 "$HERE/host/apply-hooks.py")
+(cd "$SRC" && python3 "$HERE/host/apply-hooks.py" && python3 "$HERE/host/apply-det-hooks.py")
 
 # xenia-build.py configures CMake (Ninja Multi-Config in build/) and writes build/version.h.
 (cd "$SRC" && CC=clang CXX=clang++ python3 xenia-build.py build --config=release --cc=clang \
