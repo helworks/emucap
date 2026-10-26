@@ -833,12 +833,8 @@ fn runtime_diagnostic(
     }
 }
 
-impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
-    fn capabilities(&self) -> &Capabilities {
-        self.inner.capabilities()
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, LinkError> {
+impl<L: EmulatorLink> ObservedLink<L> {
+    fn call_once(&mut self, method: &str, params: Value) -> Result<Value, LinkError> {
         if requires_control_lease(method) {
             self.ensure_mutation_lease(method, &params)?;
         }
@@ -850,7 +846,7 @@ impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
         result
     }
 
-    fn call_with_progress(
+    fn call_with_progress_once(
         &mut self,
         method: &str,
         params: Value,
@@ -870,6 +866,52 @@ impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
             Err(error) => self.record_failure(method, error),
         }
         result
+    }
+}
+
+impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
+    fn capabilities(&self) -> &Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, LinkError> {
+        if super::advance_continuation::is_advance(method) {
+            // An advance that an adapter cut short on host time is continued to its requested
+            // length, so the units it runs never depend on host speed.
+            return super::advance_continuation::advance_to_completion(params, |params, _| {
+                self.call_once(method, params)
+            });
+        }
+        self.call_once(method, params)
+    }
+
+    fn call_with_progress(
+        &mut self,
+        method: &str,
+        params: Value,
+        observer: &mut ProgressObserver<'_>,
+        control: &ProgressCallControl,
+    ) -> Result<Value, LinkError> {
+        if super::advance_continuation::is_advance(method) {
+            return super::advance_continuation::advance_to_completion(
+                params,
+                |mut params, continued| {
+                    let mut control = control.clone();
+                    if continued {
+                        // A continuation is a new owned operation under the same parent.
+                        if let Some(key) = params.get_mut("_control").filter(|key| key.is_object())
+                        {
+                            key["operation_id"] = Value::from(super::temporal::fresh_identity());
+                            if let Some(abort) = control.abort.as_mut() {
+                                abort.params = key.clone();
+                            }
+                        }
+                    }
+                    self.call_with_progress_once(method, params, observer, &control)
+                },
+            );
+        }
+        self.call_with_progress_once(method, params, observer, control)
     }
 
     fn begin_temporal_control(
