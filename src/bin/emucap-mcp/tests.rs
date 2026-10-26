@@ -703,10 +703,14 @@ fn broker_helper_child_is_waited_by_reaper_thread() {
 }
 
 #[test]
-fn broker_missing_helper_reports_spawn_failure() {
+fn broker_missing_helper_reports_failure() {
     let root = tempfile::tempdir().unwrap();
     let command = std::process::Command::new(root.path().join("missing-broker"));
-    assert!(spawn_reaped(command).join().unwrap().is_err());
+    match spawn_reaped(command).join().unwrap() {
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
+        // Rosetta's Linux exec translation reports a missing image as exit 127.
+        Ok(status) => assert_eq!(status.code(), Some(127)),
+    }
 }
 
 #[test]
