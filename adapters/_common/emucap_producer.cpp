@@ -544,10 +544,11 @@ void Producer::read_handoff() {
 }
 
 bool Producer::start() {
+	std::lock_guard<std::mutex> lifecycle_lock(stop_mutex_);
 	if (started_) return true;
 	read_handoff();
 	start_frozen_ = (env("EMUCAP_START_FROZEN") == "1" && backend_.controlled_start()) || handoff_fd_ >= 0;
-	frozen_ = start_frozen_;
+	frozen_ = false;
 	if (handoff_fd_ >= 0) {
 		frame_ = handoff_frame_;
 		stop_epoch_ = handoff_epoch_;
@@ -569,17 +570,48 @@ bool Producer::start() {
 	WSADATA wsa;
 	WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
-	backend_.cpu_state(cpu_targets_);
-	started_ = true;
-	transport_ = std::thread([this] { transport_main(); });
-	if (backend_.self_paced()) {
-		if (start_frozen_) {
-			backend_.halt();
-			halted_ = true;
-		}
-		service_ = std::thread([this] { service_main(); });
+	if (!backend_.self_paced()) {
+		backend_.cpu_state(cpu_targets_);
+		frozen_ = start_frozen_;
 	}
+	started_ = true;
+	// Both thread handles are owned by start()/stop(). The service must never
+	// assign transport_: stop() could otherwise miss a late joinable thread.
+	if (backend_.self_paced()) service_ = std::thread([this] { prepare_self_paced(); });
+	transport_ = std::thread([this] { transport_main(); });
 	return true;
+}
+
+void Producer::prepare_self_paced() {
+	std::string error;
+	try {
+		if (!backend_.wait_until_ready(error)) {
+			if (error.empty()) error = "emulator boot failed";
+		} else if (!quit_) {
+			if (start_frozen_) {
+				backend_.halt();
+				halted_ = true;
+				at_entry_ = backend_.controlled_start();
+			}
+			if (!quit_) {
+				backend_.cpu_state(cpu_targets_);
+				frame_ = backend_.frame_count();
+			}
+		}
+	} catch (const std::exception& e) {
+		error = e.what();
+	} catch (...) {
+		error = "unknown emulator startup failure";
+	}
+	{
+		std::lock_guard<std::mutex> lock(startup_mutex_);
+		startup_error_ = error;
+		frozen_ = !quit_ && error.empty() && start_frozen_;
+		startup_done_ = true;
+	}
+	startup_cv_.notify_all();
+	if (!error.empty()) log("emulator startup failed: %s", error);
+	if (!quit_ && error.empty()) service_main();
 }
 
 // Self-paced hosts: execute each request as it arrives; the emulator runs its own frame loop.
@@ -602,7 +634,10 @@ void Producer::service_main() {
 }
 
 void Producer::stop() {
+	std::lock_guard<std::mutex> lifecycle_lock(stop_mutex_);
 	quit_ = true;
+	if (started_ && backend_.self_paced()) backend_.cancel_pending();
+	startup_cv_.notify_all();
 	queue_cv_.notify_all();
 	if (transport_.joinable()) transport_.join();
 	if (service_.joinable()) service_.join();
@@ -733,7 +768,8 @@ Json Producer::status() const {
 	s.set("connected", Json(true));
 	s.set("system", Json(backend_.system()));
 	s.set("adapter", Json(backend_.adapter()));
-	s.set("state", Json(frozen_.load() ? "frozen" : "running"));
+	const bool confirmed_frozen = frozen_.load() && (!backend_.self_paced() || halted_.load());
+	s.set("state", Json(confirmed_frozen ? "frozen" : "running"));
 	s.set("frame", Json((unsigned long long)frame_.load()));
 	s.set("boundary", Json(at_entry_.load() && frame_.load() == 0 ? "pre_first_instruction" : "frame_boundary"));
 	s.set("execution_limits", execution_limits());
@@ -782,6 +818,12 @@ Json Producer::rom_info() {
 
 std::string Producer::local_reply(uint64_t id, const std::string& method, const Json&, bool& handled) {
 	handled = true;
+	if (started_ && backend_.self_paced()) {
+		std::lock_guard<std::mutex> lock(startup_mutex_);
+		if (!startup_done_) return err(id, "not_ready", "emulator startup is pending");
+		if (!startup_error_.empty()) return err(id, "emulator_error", startup_error_);
+		if (quit_) return err(id, "emulator_error", "producer stopped");
+	}
 	if (backend_.self_paced()) frame_ = backend_.frame_count();
 	if (method == "hello") return ok(id, hello());
 	if (method == "status") return ok(id, status());
@@ -864,6 +906,11 @@ void Producer::serve_handoff() {
 }
 
 void Producer::transport_main() {
+	if (backend_.self_paced()) {
+		std::unique_lock<std::mutex> lock(startup_mutex_);
+		startup_cv_.wait(lock, [this] { return quit_ || startup_done_; });
+		if (quit_) return;
+	}
 	int delay_ms = 50;
 	if (handoff_fd_ >= 0) serve_handoff();
 	while (!quit_) {
@@ -1120,15 +1167,17 @@ void Producer::execute(const std::shared_ptr<Job>& job) {
 	std::string reply;
 	try {
 		reply = run_job(job);
+		// Publish a frozen reply only after the backend has acknowledged the stop.
+		if (frozen_.load() && !step_job_ && !halted_) {
+			backend_.halt();
+			halted_ = true;
+		}
 	} catch (const std::exception& e) {
-		reply = err(job->id, "internal_error", e.what());
+		if (!halted_) frozen_ = false;
+		reply = err(job->id, "emulator_error", e.what());
 	} catch (...) {
+		if (!halted_) frozen_ = false;
 		reply = err(job->id, "internal_error", "unknown producer exception");
-	}
-	// A frozen stop is only reported after every guest thread has stopped.
-	if (frozen_.load() && !step_job_ && !halted_) {
-		backend_.halt();
-		halted_ = true;
 	}
 	if (!reply.empty()) finish(job, reply);
 }
@@ -1147,6 +1196,13 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 
 	if (method == "pause") {
 		frozen_ = true;
+		if (backend_.self_paced()) {
+			if (!halted_) {
+				backend_.halt();
+				halted_ = true;
+			}
+			frame_ = backend_.frame_count();
+		}
 		stop_epoch_++;
 		Json r = Json::object();
 		r.set("status", Json("completed"));
@@ -1156,6 +1212,7 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 		return ok(id, r);
 	}
 	if (method == "resume") {
+		at_entry_ = false;
 		frozen_ = false;
 		if (backend_.self_paced() && halted_) {
 			backend_.unhalt();
@@ -1184,7 +1241,10 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 			const uint64_t before = backend_.frame_count();
 			uint64_t completed = 0;
 			std::string error;
+			at_entry_ = false;
+			halted_ = false;
 			const bool ok_advance = backend_.advance(count, kNoHostDeadline, completed, error);
+			halted_ = true; // advance's contract leaves the guest stopped.
 			frozen_ = true;
 			stop_epoch_++;
 			frame_ = backend_.frame_count();

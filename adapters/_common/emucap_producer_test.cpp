@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 using emucap_producer::Backend;
@@ -130,9 +131,216 @@ void boundary_step_ends_only_at_its_last_frame() {
 	check(!result.has("reason"), "a completed step carries no interruption reason");
 }
 
+
+// These tests fail if startup advertises a frozen guest before the backend has
+// loaded and acknowledged its halt, or if shutdown leaves a thread behind.
+class StartupBackend : public FakeBackend {
+public:
+	StartupBackend() : FakeBackend(true) {}
+	bool wait_until_ready(std::string& error) override {
+		std::unique_lock<std::mutex> lock(mutex);
+		waiting_for_boot = true;
+		cv.notify_all();
+		cv.wait(lock, [&] { return boot_done || cancelled; });
+		if (cancelled) { error = "startup cancelled"; return false; }
+		if (!boot_ok) { error = "fixture boot failed"; return false; }
+		return true;
+	}
+	void halt() override {
+		std::unique_lock<std::mutex> lock(mutex);
+		halting = true;
+		cv.notify_all();
+		cv.wait(lock, [&] { return halt_ack || cancelled; });
+		if (cancelled) throw std::runtime_error("startup cancelled");
+		if (fail_halt) throw std::runtime_error("fixture halt failed");
+	}
+	void cancel_pending() override {
+		std::lock_guard<std::mutex> lock(mutex);
+		cancelled = true;
+		cv.notify_all();
+	}
+	void await_boot_waiter() {
+		std::unique_lock<std::mutex> lock(mutex);
+		cv.wait(lock, [&] { return waiting_for_boot; });
+	}
+	void complete_boot(bool success) {
+		std::lock_guard<std::mutex> lock(mutex);
+		boot_ok = success;
+		boot_done = true;
+		cv.notify_all();
+	}
+	void await_halt() {
+		std::unique_lock<std::mutex> lock(mutex);
+		cv.wait(lock, [&] { return halting; });
+	}
+	void acknowledge_halt() {
+		std::lock_guard<std::mutex> lock(mutex);
+		halt_ack = true;
+		cv.notify_all();
+	}
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool waiting_for_boot = false, boot_done = false, boot_ok = false;
+	bool halting = false, halt_ack = false, cancelled = false, fail_halt = false;
+};
+
+class ManagedEnvironment {
+public:
+	ManagedEnvironment() {
+		for (const auto& item : values) {
+			const char* old = std::getenv(item.first.c_str());
+			previous.push_back({item.first, old ? old : ""});
+			present.push_back(old != nullptr);
+			set(item.first, item.second);
+		}
+	}
+	~ManagedEnvironment() {
+		for (size_t i = 0; i < previous.size(); ++i) {
+			if (present[i]) set(previous[i].first, previous[i].second);
+			else {
+#ifdef _WIN32
+				_putenv_s(previous[i].first.c_str(), "");
+#else
+				unsetenv(previous[i].first.c_str());
+#endif
+			}
+		}
+	}
+private:
+	static void set(const std::string& name, const std::string& value) {
+#ifdef _WIN32
+		_putenv_s(name.c_str(), value.c_str());
+#else
+		setenv(name.c_str(), value.c_str(), 1);
+#endif
+	}
+	std::vector<std::pair<std::string, std::string>> values = {
+		{"EMUCAP_PORT", "1"}, {"EMUCAP_SESSION_TOKEN", "fixture-key"},
+		{"EMUCAP_LAUNCH_ID", "fixture-launch"}, {"EMUCAP_START_FROZEN", "1"},
+		{"EMUCAP_PRODUCER_HANDOFF", ""}
+	};
+	std::vector<std::pair<std::string, std::string>> previous;
+	std::vector<bool> present;
+};
+
+void await_startup(Producer& producer) {
+	std::unique_lock<std::mutex> lock(producer.startup_mutex_);
+	producer.startup_cv_.wait(lock, [&] { return producer.startup_done_; });
+}
+
+void self_paced_start_publishes_frozen_only_after_halt_acknowledgement() {
+	ManagedEnvironment environment;
+	StartupBackend backend;
+	Producer producer(backend);
+	check(producer.start(), "managed self-paced start is asynchronous");
+	backend.await_boot_waiter();
+	check(!producer.frozen(), "initial stopped guest is not a confirmed frozen stop");
+	auto reply = parse(producer.handle_line_now(R"({"id":10,"method":"status"})"));
+	check(!reply.get("ok").as_bool(), "status cannot advertise readiness before boot");
+	backend.complete_boot(true);
+	backend.await_halt();
+	reply = parse(producer.handle_line_now(R"({"id":11,"method":"hello"})"));
+	check(!reply.get("ok").as_bool(), "hello waits for halt acknowledgement too");
+	backend.acknowledge_halt();
+	await_startup(producer);
+	reply = parse(producer.handle_line_now(R"({"id":12,"method":"status"})"));
+	check(reply.get("ok").as_bool(), "ready status succeeds");
+	check(reply.get("result").get("state").as_string() == "frozen", "acknowledged halt is frozen");
+	check(reply.get("result").get("boundary").as_string() == "pre_first_instruction", "initial boundary precedes guest execution");
+	producer.stop();
+}
+
+void self_paced_boot_failure_is_an_error_not_a_frozen_stop() {
+	ManagedEnvironment environment;
+	StartupBackend backend;
+	Producer producer(backend);
+	producer.start();
+	backend.await_boot_waiter();
+	backend.complete_boot(false);
+	await_startup(producer);
+	const auto reply = parse(producer.handle_line_now(R"({"id":13,"method":"hello"})"));
+	check(!reply.get("ok").as_bool(), "boot failure fails hello");
+	check(reply.get("error").get("message").as_string() == "fixture boot failed", "boot failure is explicit");
+	check(!producer.frozen(), "boot failure never confirms frozen");
+	producer.stop();
+}
+
+void self_paced_halt_failure_is_an_error_not_readiness() {
+	ManagedEnvironment environment;
+	StartupBackend backend;
+	backend.fail_halt = true;
+	Producer producer(backend);
+	producer.start();
+	backend.await_boot_waiter();
+	backend.complete_boot(true);
+	backend.await_halt();
+	backend.acknowledge_halt();
+	await_startup(producer);
+	const auto reply = parse(producer.handle_line_now(R"({"id":15,"method":"status"})"));
+	check(!reply.get("ok").as_bool(), "failed halt cannot publish readiness");
+	check(reply.get("error").get("message").as_string() == "fixture halt failed", "halt failure is explicit");
+	check(!producer.frozen(), "failed halt is never frozen");
+	producer.stop();
+}
+
+void status_during_pause_waits_for_quiescence() {
+	StartupBackend backend;
+	Producer producer(backend);
+	auto job = std::make_shared<Producer::Job>();
+	job->id = 16;
+	job->method = "pause";
+	job->params = Json::object();
+	std::thread worker([&] { producer.execute(job); });
+	backend.await_halt();
+	const auto pending = parse(producer.handle_line_now(R"({"id":17,"method":"status"})"));
+	check(pending.get("result").get("state").as_string() != "frozen", "pause intent cannot masquerade as a confirmed halt");
+	// The guest can advance while the backend is still acknowledging pause.
+	backend.frames_ = 7;
+	backend.acknowledge_halt();
+	worker.join();
+	const auto completed = parse(job->reply);
+	check(completed.get("ok").as_bool() && completed.get("result").get("state").as_string() == "frozen", "pause completes after backend acknowledgement");
+	check(u64(completed.get("result").get("frame")) == 7, "pause reports the acknowledged frame, not its earlier request frame");
+}
+
+void self_paced_shutdown_cancels_boot_and_halt_without_late_threads() {
+	ManagedEnvironment environment;
+	for (bool during_halt : {false, true}) {
+		for (int i = 0; i < 8; ++i) {
+			StartupBackend backend;
+			Producer producer(backend);
+			producer.start();
+			backend.await_boot_waiter();
+			if (during_halt) { backend.complete_boot(true); backend.await_halt(); }
+			std::thread first_stop([&] { producer.stop(); });
+			std::thread second_stop([&] { producer.stop(); });
+			first_stop.join();
+			second_stop.join();
+			check(!producer.transport_.joinable() && !producer.service_.joinable(), "stop joins every worker even during startup");
+			check(!producer.connected(), "shutdown cannot publish a connection after cancellation");
+			producer.stop();
+		}
+	}
+}
+
+void restored_input_override_survives_lifecycle_changes() {
+	FakeBackend backend(true);
+	Producer producer(backend);
+	producer.restore_input_override(1);
+	const auto reply = parse(producer.handle_line_now(R"({"id":14,"method":"status"})"));
+	const auto& input = reply.get("result").get("input_override");
+	check(input.get("engaged").as_bool() && u64(input.get("pressed_mask")) == 1, "restored held input remains observable");
+}
+
 }  // namespace
 
 int main() {
+	self_paced_start_publishes_frozen_only_after_halt_acknowledgement();
+	self_paced_boot_failure_is_an_error_not_a_frozen_stop();
+	self_paced_halt_failure_is_an_error_not_readiness();
+	status_during_pause_waits_for_quiescence();
+	self_paced_shutdown_cancels_boot_and_halt_without_late_threads();
+	restored_input_override_survives_lifecycle_changes();
 	self_paced_advance_has_no_host_deadline();
 	self_paced_advance_reports_a_guest_stop_not_a_host_deadline();
 	boundary_step_ends_only_at_its_last_frame();

@@ -176,7 +176,7 @@ public:
 	virtual void halt() {}
 	virtual void unhalt() {}
 
-	// Self-paced emulators own their frame loop (RPCS3, Cemu): the producer serves requests on
+	// Self-paced emulators own their frame loop (RPCS3): the producer serves requests on
 	// its own service thread instead of at boundary() calls, halt()/unhalt() pause and resume the
 	// guest, and advance() runs exactly `frames` frames from a halted guest and leaves it halted.
 	// advance() must run to completion: it returns early only when the guest itself stopped (with
@@ -184,6 +184,11 @@ public:
 	// kNoHostDeadline; the parameter is kept for source compatibility and must not be used to cut
 	// an advance short on host time.
 	virtual bool self_paced() const { return false; }
+	// Service-thread startup: wait for an explicit boot result before any connection
+	// can advertise the machine. Returning false publishes an emulator_error.
+	virtual bool wait_until_ready(std::string& /*error*/) { return true; }
+	// Thread-safe cancellation of backend waits; stop() calls this before joining.
+	virtual void cancel_pending() {}
 	virtual bool advance(uint64_t /*frames*/, int64_t /*deadline_ms*/, uint64_t& completed, std::string& error) {
 		completed = 0;
 		error = "advance is not implemented";
@@ -262,6 +267,7 @@ private:
 
 	void transport_main();
 	void service_main();
+	void prepare_self_paced();
 	bool serve_connection(int fd);
 	void serve_handoff();
 	std::string local_reply(uint64_t id, const std::string& method, const Json& params, bool& handled);
@@ -315,7 +321,13 @@ private:
 
 	std::atomic<uint64_t> held_mask_{0};
 	std::atomic<bool> override_engaged_{false};
-	bool halted_ = false;
+	std::atomic<bool> halted_{false};
+
+	std::mutex stop_mutex_; // Serializes handle creation and concurrent shutdowns.
+	std::mutex startup_mutex_;
+	std::condition_variable startup_cv_;
+	bool startup_done_ = false;
+	std::string startup_error_;
 
 	std::mutex rom_mutex_;
 	bool rom_cached_ = false;
