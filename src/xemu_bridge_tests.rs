@@ -11,7 +11,7 @@ struct FakeQmp {
     pending_events: Vec<Value>,
     replies: VecDeque<(String, QmpResult<Value>)>,
     calls: Vec<(String, Option<Value>)>,
-    budgets: Vec<(String, Duration)>,
+    budgets: Vec<(String, Option<Duration>)>,
     terminal: bool,
     require_stop_before_call: Option<(usize, Rc<Cell<bool>>)>,
 }
@@ -73,7 +73,7 @@ impl QmpTransport for FakeQmp {
         &mut self,
         command: &str,
         arguments: Option<Value>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> QmpResult<Value> {
         self.budgets.push((command.into(), timeout));
         self.execute(command, arguments)
@@ -657,7 +657,7 @@ fn save_state_publishes_generation_media_eeprom_and_host_identity() {
 }
 
 #[test]
-fn snapshot_jobs_wait_beyond_the_native_reply_budget() {
+fn snapshot_jobs_wait_for_completion_without_a_host_budget() {
     // xemu can finish an internal snapshot inside the snapshot-save dispatch itself; a 5 s
     // reply budget poisoned QMP on Windows after the guest had dirtied the generation HDD.
     let temp = tempfile::tempdir().unwrap();
@@ -687,8 +687,8 @@ fn snapshot_jobs_wait_beyond_the_native_reply_budget() {
             .map(|(_, budget)| *budget)
             .unwrap_or_else(|| panic!("{command} did not use an explicit budget"))
     };
-    assert!(budget("snapshot-save") >= Duration::from_secs(30));
-    assert!(budget("query-jobs") >= Duration::from_secs(5));
+    assert_eq!(budget("snapshot-save"), None);
+    assert_eq!(budget("query-jobs"), None);
 }
 
 #[test]

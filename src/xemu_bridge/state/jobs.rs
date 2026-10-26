@@ -1,9 +1,5 @@
 use super::*;
 
-use std::time::Instant;
-
-const STATE_JOB_TIMEOUT: Duration = Duration::from_secs(60);
-const STATE_JOB_MIN_POLL_BUDGET: Duration = Duration::from_secs(5);
 const STATE_JOB_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,15 +109,12 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             })
         };
         // QEMU can complete an internal snapshot inside the command's own main-loop dispatch, so
-        // the command and its polls share the job budget instead of the 5 s native reply budget.
-        let deadline = Instant::now() + STATE_JOB_TIMEOUT;
+        // the command and its polls wait for their replies with no host-time budget: a state job
+        // ends when QEMU concludes it (or the connection closes), never because the host was slow.
         self.qmp
-            .execute_with_timeout(command, Some(arguments), STATE_JOB_TIMEOUT)?;
+            .execute_with_timeout(command, Some(arguments), None)?;
         loop {
-            let budget = deadline
-                .saturating_duration_since(Instant::now())
-                .max(STATE_JOB_MIN_POLL_BUDGET);
-            let jobs = self.qmp.execute_with_timeout("query-jobs", None, budget)?;
+            let jobs = self.qmp.execute_with_timeout("query-jobs", None, None)?;
             let jobs = jobs.as_array().ok_or_else(|| {
                 XemuBridgeError::Emulator("xemu query-jobs did not return a list".into())
             })?;
@@ -145,18 +138,6 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                     return Ok(());
                 }
             }
-            if Instant::now() >= deadline {
-                let (settled, cleanup) = self.cancel_state_job(&job_id);
-                if !settled {
-                    self.state_integrity_error = Some(format!(
-                        "xemu {command} job {job_id} exceeded its deadline and cleanup was not proven: {cleanup}"
-                    ));
-                }
-                return Err(XemuBridgeError::Emulator(format!(
-                    "xemu {command} did not reach a terminal job state within {} ms; cleanup {cleanup}",
-                    STATE_JOB_TIMEOUT.as_millis(),
-                )));
-            }
             std::thread::sleep(STATE_JOB_POLL_INTERVAL);
         }
     }
@@ -171,38 +152,6 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             if self.delete_snapshot(&tag, &node).is_err() {
                 self.pending_state_snapshot_cleanup.push((tag, node));
             }
-        }
-    }
-
-    fn cancel_state_job(&mut self, job_id: &str) -> (bool, String) {
-        if let Err(error) = self.qmp.execute("job-cancel", Some(json!({"id":job_id}))) {
-            return (false, format!("cancel failed ({error})"));
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let jobs = match self.qmp.execute("query-jobs", None) {
-                Ok(value) => value,
-                Err(error) => return (false, format!("terminal query failed ({error})")),
-            };
-            let Some(jobs) = jobs.as_array() else {
-                return (false, "terminal query was not a list".into());
-            };
-            let Some(job) = jobs
-                .iter()
-                .find(|job| job.get("id").and_then(Value::as_str) == Some(job_id))
-            else {
-                return (true, "completed; job no longer present".into());
-            };
-            if job.get("status").and_then(Value::as_str) == Some("concluded") {
-                return match self.qmp.execute("job-dismiss", Some(json!({"id":job_id}))) {
-                    Ok(_) => (true, "completed and dismissed".into()),
-                    Err(error) => (false, format!("dismiss failed ({error})")),
-                };
-            }
-            if Instant::now() >= deadline {
-                return (false, "did not conclude within the cleanup deadline".into());
-            }
-            std::thread::sleep(STATE_JOB_POLL_INTERVAL);
         }
     }
 }

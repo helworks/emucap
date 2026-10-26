@@ -37,13 +37,15 @@ pub type QmpResult<T> = Result<T, QmpError>;
 pub trait QmpTransport {
     fn execute(&mut self, command: &str, arguments: Option<Value>) -> QmpResult<Value>;
 
-    /// Execute with an explicit response budget for commands that QEMU completes
-    /// synchronously in its main loop, such as internal snapshot jobs.
+    /// Execute with an explicit response budget, or with none (`None`): the reply is awaited
+    /// until it arrives or the connection closes. Used for commands that QEMU completes
+    /// synchronously in its main loop, such as internal snapshot jobs, whose duration must never
+    /// decide whether a state operation succeeded.
     fn execute_with_timeout(
         &mut self,
         command: &str,
         arguments: Option<Value>,
-        _timeout: Duration,
+        _timeout: Option<Duration>,
     ) -> QmpResult<Value> {
         self.execute(command, arguments)
     }
@@ -144,11 +146,11 @@ impl QmpClient {
 
     fn initialize(&mut self) -> QmpResult<()> {
         let deadline = Instant::now() + self.timeout;
-        let (greeting, _) = self.read_value(deadline)?;
+        let (greeting, _) = self.read_value(Some(deadline))?;
         if greeting.get("QMP").and_then(Value::as_object).is_none() {
             return self.protocol_error("server greeting does not contain a QMP object");
         }
-        self.execute_inner("qmp_capabilities", None, deadline)?;
+        self.execute_inner("qmp_capabilities", None, Some(deadline))?;
         Ok(())
     }
 
@@ -172,15 +174,18 @@ impl QmpClient {
         Err(error.into())
     }
 
-    fn remaining(&mut self, deadline: Instant) -> QmpResult<Duration> {
+    fn remaining(&mut self, deadline: Option<Instant>) -> QmpResult<Option<Duration>> {
+        let Some(deadline) = deadline else {
+            return Ok(None);
+        };
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return self.stream_error(std::io::Error::from(std::io::ErrorKind::TimedOut));
         }
-        Ok(remaining)
+        Ok(Some(remaining))
     }
 
-    fn write_value(&mut self, value: &Value, deadline: Instant) -> QmpResult<()> {
+    fn write_value(&mut self, value: &Value, deadline: Option<Instant>) -> QmpResult<()> {
         let mut bytes = match serde_json::to_vec(value) {
             Ok(bytes) => bytes,
             Err(error) => return self.stream_error(error),
@@ -189,7 +194,7 @@ impl QmpClient {
         let mut written = 0;
         while written < bytes.len() {
             let remaining = self.remaining(deadline)?;
-            self.stream.get_ref().set_write_timeout(Some(remaining))?;
+            self.stream.get_ref().set_write_timeout(remaining)?;
             match self.stream.get_mut().write(&bytes[written..]) {
                 Ok(0) => {
                     return self.stream_error(std::io::Error::from(std::io::ErrorKind::WriteZero))
@@ -201,10 +206,10 @@ impl QmpClient {
         Ok(())
     }
 
-    fn read_value(&mut self, deadline: Instant) -> QmpResult<(Value, usize)> {
+    fn read_value(&mut self, deadline: Option<Instant>) -> QmpResult<(Value, usize)> {
         let line = loop {
             let remaining = self.remaining(deadline)?;
-            self.stream.get_ref().set_read_timeout(Some(remaining))?;
+            self.stream.get_ref().set_read_timeout(remaining)?;
             match read_ndjson_chunk(&mut self.stream, &mut self.pending) {
                 Ok(Some(line)) => break line,
                 Ok(None) => {
@@ -228,7 +233,7 @@ impl QmpClient {
         &mut self,
         command: &str,
         arguments: Option<Value>,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> QmpResult<Value> {
         self.ensure_usable()?;
         let id = self.next_id;
@@ -310,16 +315,20 @@ fn retryable_handshake_io(error: &std::io::Error) -> bool {
 
 impl QmpTransport for QmpClient {
     fn execute(&mut self, command: &str, arguments: Option<Value>) -> QmpResult<Value> {
-        self.execute_inner(command, arguments, Instant::now() + self.timeout)
+        self.execute_inner(command, arguments, Some(Instant::now() + self.timeout))
     }
 
     fn execute_with_timeout(
         &mut self,
         command: &str,
         arguments: Option<Value>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> QmpResult<Value> {
-        self.execute_inner(command, arguments, Instant::now() + timeout)
+        self.execute_inner(
+            command,
+            arguments,
+            timeout.map(|timeout| Instant::now() + timeout),
+        )
     }
 
     fn drain_events(&mut self) -> Vec<Value> {
