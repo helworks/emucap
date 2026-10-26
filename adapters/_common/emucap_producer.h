@@ -196,9 +196,9 @@ public:
 	// restarts_to_load() is true, load_state validates the file, makes the Control connection
 	// survive exec() and calls restart_for_load(), which must exec() a fresh emulator process with
 	// the same pid (it returns only on failure). The new process re-runs the boot with the logged
-	// inputs to the saved frame, then calls Producer::start() and Producer::entry() there; start()
-	// finds the handed-off connection in EMUCAP_PRODUCER_HANDOFF, adopts it instead of connecting,
-	// answers the pending load_state once entry() parks, and serves the session from that frame.
+	// inputs to the saved frame. It calls Producer::start() before replay to keep the pending call
+	// alive on the connection in EMUCAP_PRODUCER_HANDOFF, then Producer::entry() at the saved frame.
+	// The transport answers load_state only once entry() parks and serves the session from there.
 	virtual bool restarts_to_load() const { return false; }
 	virtual bool restart_for_load(const std::vector<uint8_t>& /*payload*/, uint64_t /*frame*/, std::string& error) {
 		error = "restart_for_load is not implemented";
@@ -239,6 +239,12 @@ public:
 	// Read EMUCAP_PRODUCER_HANDOFF without starting the transport (hosts call this before boot to
 	// learn the frame to replay to). start() calls it too.
 	void read_handoff();
+	// Restart replay has already applied the backend's input at the restored boundary. Keep
+	// the observable input override consistent before entry() completes the pending load.
+	void restore_input_override(uint64_t mask) {
+		held_mask_ = mask;
+		override_engaged_ = mask != 0;
+	}
 
 	// Run a request synchronously on the calling (emulator) thread. Used by tests and --stdio.
 	std::string handle_line_now(const std::string& line);

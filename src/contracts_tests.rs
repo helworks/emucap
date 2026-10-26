@@ -697,6 +697,7 @@ fn cemu_producer_advertisement() {
     let exceptions = [
         "cemu.execution.instruction-step-absent",
         "cemu.input-hold.port-zero-only",
+        "cemu.state-load.external-media",
     ];
     let value = advertisement_value(&exceptions);
     let ad = ContractAdvertisement::Reported(serde_json::from_value(value).unwrap());
@@ -714,6 +715,8 @@ fn cemu_producer_advertisement() {
         "step",
         "set_input",
         "screenshot",
+        "save_state",
+        "load_state",
         "poll_events",
         "list_breakpoints",
         "clear_all_breakpoints",

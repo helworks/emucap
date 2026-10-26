@@ -57,7 +57,13 @@ None for unencrypted homebrew (`.wuhb`, `.rpx`). Encrypted titles need the opera
 - A `start_frozen` cold boot followed by the same inputs gives identical screenshots and guest
   memory in every launch. The interpreter is slow (about 10 frames per second for the demo disc
   menu under llvmpipe).
-- No savestates.
+- In deterministic mode, savestates record inputs and memory writes from the controlled start.
+  `load_state` restarts Cemu with a fresh profile, replays to the saved frame, and verifies a
+  digest of accessible MEM1/MEM2 before returning frozen. Restoring takes about as long as the
+  original run. The Control connection remains active throughout the replay.
+- Files use the current game and deterministic settings; external media is not restored. A
+  replay whose memory digest differs exits with an explicit divergence error instead of claiming
+  a restored state. CPU register capture is not implemented; `get_state` has no PPC registers.
 - The wrapper turns off Cemu's overlay and notifications so the read-back frame holds only guest
   output.
 - Buttons: `a b x y left right up down zl zr l r plus minus` (Wii U GamePad, port 0).

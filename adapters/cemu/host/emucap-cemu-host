@@ -26,6 +26,9 @@ HOME_DIR="${EMUCAP_GENERATION_HOME:-$PWD}"
 # time, GPU and IOSU in lockstep, fixed RTC (EMUCAP_FIXED_TIME) and account seed. TZ pins the
 # local-time conversion of the RTC origin.
 export EMUCAP_DETERMINISTIC="${EMUCAP_DETERMINISTIC:-1}" TZ=UTC
+# load_state restarts Cemu through this wrapper with a fresh profile under the first
+# generation home (emucap_cemu.cpp restart_for_load).
+export EMUCAP_CEMU_WRAPPER="$HERE/$(basename "$0")" EMUCAP_CEMU_BASE_HOME="${EMUCAP_CEMU_BASE_HOME:-$HOME_DIR}"
 export XDG_CONFIG_HOME="$HOME_DIR/config" XDG_DATA_HOME="$HOME_DIR/data" XDG_CACHE_HOME="$HOME_DIR/cache"
 CFG="$XDG_CONFIG_HOME/Cemu"
 DATA="$XDG_DATA_HOME/Cemu"
