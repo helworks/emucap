@@ -3754,6 +3754,7 @@ fn controlled_start_adapters_advertise_and_default_start_frozen() {
         ("game.iso", "wii", None, "dolphin"),
         ("game.nds", "nds", Some(crate::args::NdsBackendArgs::Melonds), "melonds"),
         ("game.3dsx", "3ds", None, "azahar"),
+        ("game.wuhb", "wiiu", None, "cemu"),
         ("game.iso", "xbox", None, "xemu"),
     ] {
         let plan = start_frozen_plan(file, system, backend);
@@ -3782,7 +3783,6 @@ fn established_controlled_start_adapters_keep_a_running_default() {
 #[test]
 fn hosts_without_a_controlled_start_neither_advertise_nor_default_it() {
     for (file, system, adapter) in [
-        ("game.wuhb", "wiiu", "cemu"),
         ("game.vpk", "psvita", "vita3k"),
         ("game.self", "ps3", "rpcs3"),
         ("game.pbp", "psp", "ppsspp"),
@@ -3800,8 +3800,8 @@ fn hosts_without_a_controlled_start_neither_advertise_nor_default_it() {
 #[test]
 fn controlled_launch_refuses_a_producer_without_a_controlled_start_before_spawn() {
     let tmp = tempfile::tempdir().unwrap();
-    let content = tmp.path().join("game.wuhb");
-    std::fs::write(&content, b"rpx").unwrap();
+    let content = tmp.path().join("game.vpk");
+    std::fs::write(&content, b"vpk").unwrap();
     let mut link = NotConnectedPortLink::new();
 
     let out = make_launch(
@@ -3809,7 +3809,7 @@ fn controlled_launch_refuses_a_producer_without_a_controlled_start_before_spawn(
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
-            system: Some("wiiu".into()),
+            system: Some("psvita".into()),
             pc98_backend: None,
             psx_backend: None,
             nds_backend: None,
@@ -3830,6 +3830,6 @@ fn controlled_launch_refuses_a_producer_without_a_controlled_start_before_spawn(
         out["reason"],
         "start_frozen is not supported by the selected adapter"
     );
-    assert_eq!(out["adapter"], "cemu");
+    assert_eq!(out["adapter"], "vita3k");
     assert_eq!(link.calls, 1, "only the preflight status call is allowed");
 }
