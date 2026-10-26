@@ -13,3 +13,6 @@ extern std::atomic<uint32_t> g_emucap_vpad_hold;
 // Starts the producer on first use and parks here while the guest is frozen.
 void emucap_cemu_tv_swap(int width, int height, const uint8_t* rgb_bottom_up);
 bool emucap_cemu_active();
+// CPU scheduler thread, before the first guest instruction (deterministic mode): the
+// pre_first_instruction boundary; parks there for start_frozen.
+void emucap_cemu_entry();

@@ -22,6 +22,10 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$CONTENT" ] || { echo "--rom is required" >&2; exit 2; }
 HOME_DIR="${EMUCAP_GENERATION_HOME:-$PWD}"
+# Deterministic mode (emucap_cemu_det.cpp): single-core interpreter, instruction-counted guest
+# time, GPU and IOSU in lockstep, fixed RTC (EMUCAP_FIXED_TIME) and account seed. TZ pins the
+# local-time conversion of the RTC origin.
+export EMUCAP_DETERMINISTIC="${EMUCAP_DETERMINISTIC:-1}" TZ=UTC
 export XDG_CONFIG_HOME="$HOME_DIR/config" XDG_DATA_HOME="$HOME_DIR/data" XDG_CACHE_HOME="$HOME_DIR/cache"
 CFG="$XDG_CONFIG_HOME/Cemu"
 DATA="$XDG_DATA_HOME/Cemu"
@@ -46,6 +50,16 @@ cat >"$CFG/settings.xml" <<EOF
     <api>0</api>
     <VSync>0</VSync>
     <AsyncCompile>false</AsyncCompile>
+    <Overlay>
+      <Position>0</Position>
+    </Overlay>
+    <Notification>
+      <Position>0</Position>
+      <ControllerProfiles>false</ControllerProfiles>
+      <ControllerBattery>false</ControllerBattery>
+      <ShaderCompiling>false</ShaderCompiling>
+      <FriendService>false</FriendService>
+    </Notification>
   </Graphic>
   <Audio>
     <api>0</api>

@@ -9,6 +9,7 @@
 
 #include "Common/precompiled.h"
 #include "emucap_cemu.h"
+#include "emucap_cemu_det.h"
 
 #include "emucap_producer.h"
 
@@ -100,14 +101,20 @@ public:
 		image = g_frame;
 		return true;
 	}
-	bool controlled_start() const override { return false; }
+	// Deterministic mode parks before the first guest instruction (emucap_cemu_entry).
+	bool controlled_start() const override { return emucap_det_enabled(); }
 	std::vector<std::string> active_exceptions() const override {
 		return {"cemu.execution.instruction-step-absent", "cemu.input-hold.port-zero-only"};
 	}
 	void extend_hello(Json& hello) const override {
 		Json notes = Json::object();
 		notes.set("frames", Json("step counts TV buffer swaps on the GPU thread"));
-		notes.set("frozen", Json("best effort: the GPU thread parks at the swap and PPC threads block on GX2 shortly after; Cemu has no emulator-wide pause"));
+		if (emucap_det_enabled())
+			notes.set("frozen", Json("emulator-wide: the GPU runs in lockstep with the single CPU scheduler thread, so parking the GPU thread at the swap stops the whole machine"));
+		else
+			notes.set("frozen", Json("best effort: the GPU thread parks at the swap and PPC threads block on GX2 shortly after; Cemu has no emulator-wide pause"));
+		if (emucap_det_enabled())
+			notes.set("determinism", Json("single-core interpreter, guest time from executed instructions, GPU and IOSU in lockstep with the CPU, fixed RTC and account seed"));
 		notes.set("savestates", Json("Cemu has no savestates"));
 		notes.set("screenshot", Json("TV output read back from the OpenGL renderer before the swap"));
 		notes.set("input", Json("Wii U GamePad (VPAD channel 0)"));
@@ -142,6 +149,9 @@ struct AutoStart {
 
 void emucap_cemu_tv_swap(int width, int height, const uint8_t* rgb_bottom_up) {
 	if (!g_producer) return;
+	// Deterministic mode: only swaps inside a GPU turn are guest frames (not the empty frames the
+	// GPU thread presents on its own before GX2Init).
+	if (emucap_det_enabled() && !emucap_det_gpu_in_turn()) return;
 	if (rgb_bottom_up && width > 0 && height > 0) {
 		const std::lock_guard<std::mutex> lock(g_frame_mutex);
 		g_frame.width = width;
@@ -150,7 +160,15 @@ void emucap_cemu_tv_swap(int width, int height, const uint8_t* rgb_bottom_up) {
 		for (int y = 0; y < height; y++)
 			std::memcpy(&g_frame.rgb[(size_t)y * width * 3], rgb_bottom_up + (size_t)(height - 1 - y) * width * 3, (size_t)width * 3);
 	}
+	if (emucap_det_enabled()) {
+		static uint64_t frames = 0;
+		emucap_det_trace_frame(++frames);
+	}
 	g_producer->boundary();
 }
 
 bool emucap_cemu_active() { return g_producer != nullptr; }
+
+void emucap_cemu_entry() {
+	if (g_producer) g_producer->entry();
+}
