@@ -179,6 +179,10 @@ public:
 	// Self-paced emulators own their frame loop (RPCS3, Cemu): the producer serves requests on
 	// its own service thread instead of at boundary() calls, halt()/unhalt() pause and resume the
 	// guest, and advance() runs exactly `frames` frames from a halted guest and leaves it halted.
+	// advance() must run to completion: it returns early only when the guest itself stopped (with
+	// `completed` frames done and an error naming why). The producer always passes
+	// kNoHostDeadline; the parameter is kept for source compatibility and must not be used to cut
+	// an advance short on host time.
 	virtual bool self_paced() const { return false; }
 	virtual bool advance(uint64_t /*frames*/, int64_t /*deadline_ms*/, uint64_t& completed, std::string& error) {
 		completed = 0;
@@ -187,6 +191,9 @@ public:
 	}
 	virtual uint64_t frame_count() const { return 0; }
 };
+
+// Passed as advance()'s deadline: no host-time limit applies to an advance.
+constexpr int64_t kNoHostDeadline = INT64_MAX;
 
 // ---- producer ---------------------------------------------------------------------------------
 
@@ -277,7 +284,6 @@ private:
 	uint64_t step_remaining_ = 0;
 	uint64_t step_frame_before_ = 0;
 	bool step_was_running_ = false;
-	int64_t step_deadline_ms_ = 0;
 
 	std::atomic<uint64_t> held_mask_{0};
 	std::atomic<bool> override_engaged_{false};

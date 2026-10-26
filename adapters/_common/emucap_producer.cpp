@@ -44,13 +44,7 @@ namespace {
 constexpr uint64_t kMaxSyncAdvance = 5000;
 constexpr uint64_t kMaxTransfer = 0x10000;
 constexpr size_t kMaxLine = 8 * 1024 * 1024;
-constexpr int64_t kAdvanceBudgetMs = 245000;
 constexpr const char* kStateMagic = "EMUCAPP1";
-
-int64_t now_ms() {
-	return std::chrono::duration_cast<std::chrono::milliseconds>(
-		std::chrono::steady_clock::now().time_since_epoch()).count();
-}
 
 std::string env(const char* name) {
 	const char* value = std::getenv(name);
@@ -994,10 +988,10 @@ void Producer::boundary() {
 	if (!started_) return;
 	if (step_job_) {
 		if (step_remaining_ > 0) step_remaining_--;
+		// A step ends only at its n-th emulated frame. There is no host-time cut-off: the number
+		// of frames a step runs never depends on how fast the host is.
 		if (step_remaining_ == 0) {
 			complete_step("completed", nullptr);
-		} else if (now_ms() >= step_deadline_ms_) {
-			complete_step("interrupted", "host_deadline");
 		} else {
 			return;
 		}
@@ -1114,14 +1108,14 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 			const uint64_t before = backend_.frame_count();
 			uint64_t completed = 0;
 			std::string error;
-			const bool ok_advance = backend_.advance(count, now_ms() + kAdvanceBudgetMs, completed, error);
+			const bool ok_advance = backend_.advance(count, kNoHostDeadline, completed, error);
 			frozen_ = true;
 			stop_epoch_++;
 			frame_ = backend_.frame_count();
 			if (!ok_advance && completed == 0) return err(id, "emulator_error", error);
 			Json r = Json::object();
 			r.set("status", Json(completed == count ? "completed" : "interrupted"));
-			if (completed != count) r.set("reason", Json(error.empty() ? "host_deadline" : error));
+			if (completed != count) r.set("reason", Json(error.empty() ? "emulator_stopped" : error));
 			r.set("unit", Json("frames"));
 			r.set("requested", Json((unsigned long long)count));
 			r.set("completed", Json((unsigned long long)completed));
@@ -1138,7 +1132,6 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 		step_requested_ = count;
 		step_remaining_ = count;
 		step_frame_before_ = frame_.load();
-		step_deadline_ms_ = now_ms() + kAdvanceBudgetMs;
 		return std::string();
 	}
 	if (method == "set_input") {
