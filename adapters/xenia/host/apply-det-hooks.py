@@ -66,6 +66,13 @@ edit("src/xenia/base/clock.cc",
      "uint64_t guest_system_time_base_ = Clock::emucap_deterministic()\n"
      "                                      ? kEmucapBootSystemTime\n"
      "                                      : Clock::QueryHostSystemTime();\n")
+# Setup used to overwrite the canonical date before creating kernel threads. Their creation
+# timestamps are guest-visible and must use the same boot epoch on every process/replay.
+edit("src/xenia/emulator.cc",
+     "  Clock::set_guest_system_time_base(Clock::QueryHostSystemTime());\n",
+     "  if (!Clock::emucap_deterministic()) {\n"
+     "    Clock::set_guest_system_time_base(Clock::QueryHostSystemTime());\n"
+     "  }\n")
 edit("src/xenia/base/clock.cc",
      "uint64_t UpdateGuestClock() {\n",
      "uint64_t UpdateGuestClock() {\n"
