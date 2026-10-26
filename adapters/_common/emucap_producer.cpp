@@ -30,6 +30,7 @@ static int current_pid() { return _getpid(); }
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <fcntl.h>
 #include <unistd.h>
 using socket_t = int;
 static const socket_t kInvalidSocket = -1;
@@ -515,10 +516,42 @@ Producer::Producer(Backend& backend) : backend_(backend) {}
 
 Producer::~Producer() { stop(); }
 
+void Producer::read_handoff() {
+	if (handoff_read_) return;
+	handoff_read_ = true;
+#ifndef _WIN32
+	// fd,id,frame,stop_epoch,frame_before,sha256,path (the path may contain commas).
+	std::string text = env("EMUCAP_PRODUCER_HANDOFF");
+	if (text.empty()) return;
+	unsetenv("EMUCAP_PRODUCER_HANDOFF");
+	std::vector<std::string> parts;
+	size_t pos = 0;
+	for (int i = 0; i < 6; i++) {
+		size_t comma = text.find(',', pos);
+		if (comma == std::string::npos) return;
+		parts.push_back(text.substr(pos, comma - pos));
+		pos = comma + 1;
+	}
+	parts.push_back(text.substr(pos));
+	handoff_fd_ = std::atoi(parts[0].c_str());
+	handoff_id_ = std::strtoull(parts[1].c_str(), nullptr, 10);
+	handoff_frame_ = std::strtoull(parts[2].c_str(), nullptr, 10);
+	handoff_epoch_ = std::strtoull(parts[3].c_str(), nullptr, 10);
+	handoff_frame_before_ = std::strtoull(parts[4].c_str(), nullptr, 10);
+	handoff_sha256_ = parts[5];
+	handoff_path_ = parts[6];
+#endif
+}
+
 bool Producer::start() {
 	if (started_) return true;
-	start_frozen_ = env("EMUCAP_START_FROZEN") == "1" && backend_.controlled_start();
+	read_handoff();
+	start_frozen_ = (env("EMUCAP_START_FROZEN") == "1" && backend_.controlled_start()) || handoff_fd_ >= 0;
 	frozen_ = start_frozen_;
+	if (handoff_fd_ >= 0) {
+		frame_ = handoff_frame_;
+		stop_epoch_ = handoff_epoch_;
+	}
 	port_text_ = env("EMUCAP_PORT");
 	front_key_ = env("EMUCAP_SESSION_TOKEN");
 	launch_id_ = env("EMUCAP_LAUNCH_ID");
@@ -702,7 +735,7 @@ Json Producer::status() const {
 	s.set("adapter", Json(backend_.adapter()));
 	s.set("state", Json(frozen_.load() ? "frozen" : "running"));
 	s.set("frame", Json((unsigned long long)frame_.load()));
-	s.set("boundary", Json(at_entry_.load() ? "pre_first_instruction" : "frame_boundary"));
+	s.set("boundary", Json(at_entry_.load() && frame_.load() == 0 ? "pre_first_instruction" : "frame_boundary"));
 	s.set("execution_limits", execution_limits());
 	Json input = Json::object();
 	input.set("observable", Json(true));
@@ -791,8 +824,48 @@ static bool send_all(socket_t fd, const char* data, size_t size) {
 	return true;
 }
 
+// A process started by restart_for_load: keep the pending load_state alive while the host replays
+// to the saved frame, answer it once entry() parks there, then serve the adopted connection.
+void Producer::serve_handoff() {
+	socket_t fd = (socket_t)handoff_fd_;
+	handoff_fd_ = -1;
+	conn_fd_ = (int)fd;
+	connected_ = true;
+	auto line = [](std::string text) { text.push_back('\n'); return text; };
+	bool alive = true;
+	while (!quit_ && !at_entry_.load()) {
+		std::this_thread::sleep_for(std::chrono::seconds(1));
+		if (at_entry_.load()) break;
+		Json w = Json::object();
+		w.set("status", Json("working"));
+		std::string working = line(ok(handoff_id_, w));
+		if (!send_all(fd, working.data(), working.size())) { alive = false; break; }
+	}
+	if (alive && !quit_) {
+		Json r = Json::object();
+		r.set("status", Json("completed"));
+		r.set("path", Json(handoff_path_));
+		r.set("sha256", Json(handoff_sha256_));
+		r.set("state", Json("frozen"));
+		r.set("frame_before", Json((unsigned long long)handoff_frame_before_));
+		r.set("frame", Json((unsigned long long)frame_.load()));
+		r.set("restored_by", Json("restart"));
+		std::string reply = line(ok(handoff_id_, r));
+		if (send_all(fd, reply.data(), reply.size())) {
+			int one = 1;
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+			log("%s", "serving the Control connection handed over by restart_for_load");
+			serve_connection((int)fd);
+		}
+	}
+	connected_ = false;
+	conn_fd_ = -1;
+	close_socket(fd);
+}
+
 void Producer::transport_main() {
 	int delay_ms = 50;
+	if (handoff_fd_ >= 0) serve_handoff();
 	while (!quit_) {
 		socket_t fd = ::socket(AF_INET, SOCK_STREAM, 0);
 		if (fd == kInvalidSocket) { std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms)); continue; }
@@ -833,7 +906,9 @@ void Producer::transport_main() {
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
 		log("connected to Control MCP on port %s", port_text_);
 		connected_ = true;
+		conn_fd_ = (int)fd;
 		serve_connection((int)fd);
+		conn_fd_ = -1;
 		connected_ = false;
 		close_socket(fd);
 		if (!quit_) log("%s", "Control MCP disconnected; reconnecting");
@@ -955,6 +1030,7 @@ std::string Producer::handle_line_now(const std::string& line) {
 	return ok(id, [] { Json w = Json::object(); w.set("status", Json("deferred")); return w; }());
 }
 
+// After restart_for_load, entry() parks at the restored frame (a frame boundary unless it is 0).
 void Producer::entry() {
 	if (!started_) return;
 	at_entry_ = true;
@@ -1076,7 +1152,7 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 		r.set("status", Json("completed"));
 		r.set("state", Json("frozen"));
 		r.set("frame", Json((unsigned long long)frame_.load()));
-		r.set("boundary", Json(at_entry_ ? "pre_first_instruction" : "frame_boundary"));
+		r.set("boundary", Json(at_entry_ && frame_.load() == 0 ? "pre_first_instruction" : "frame_boundary"));
 		return ok(id, r);
 	}
 	if (method == "resume") {
@@ -1276,7 +1352,7 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 		boundary.set("runtime_generation", Json(launch_id_.empty() ? "unmanaged-" + std::to_string(current_pid()) : launch_id_));
 		boundary.set("stop_epoch", Json(epoch));
 		boundary.set("memory_mapping_epoch", Json(epoch));
-		boundary.set("kind", Json(at_entry_ ? "pre_first_instruction" : "frame_boundary"));
+		boundary.set("kind", Json(at_entry_ && frame_.load() == 0 ? "pre_first_instruction" : "frame_boundary"));
 		Json clocks = Json::array();
 		Json clock = Json::object();
 		clock.set("domain", Json("frame"));
@@ -1348,6 +1424,25 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 		for (int i = 0; i < 8; i++) frame |= (uint64_t)file[9 + adapter.size() + i] << (8 * i);
 		std::vector<uint8_t> payload(file.begin() + (long)header, file.end());
 		uint64_t before = frame_.load();
+#ifndef _WIN32
+		if (backend_.restarts_to_load()) {
+			// Hand the Control connection to the restarted process; restart_for_load returns
+			// only when the exec failed.
+			int fd = conn_fd_.load();
+			if (fd < 0) return err(id, "emulator_error", "no Control connection to hand over");
+			int flags = fcntl(fd, F_GETFD);
+			if (flags < 0 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) != 0)
+				return err(id, "emulator_error", "cannot keep the Control connection across exec");
+			std::string handoff = std::to_string(fd) + "," + std::to_string(id) + "," + std::to_string(frame) + ","
+				+ std::to_string(stop_epoch_.load() + 1) + "," + std::to_string(before) + ","
+				+ sha256_hex(file.data(), file.size()) + "," + path;
+			setenv("EMUCAP_PRODUCER_HANDOFF", handoff.c_str(), 1);
+			backend_.restart_for_load(payload, frame, error);
+			unsetenv("EMUCAP_PRODUCER_HANDOFF");
+			fcntl(fd, F_SETFD, flags);
+			return err(id, "emulator_error", "restart for load_state failed: " + error);
+		}
+#endif
 		if (!backend_.load_state(payload, error)) return err(id, "emulator_error", error);
 		frame_ = frame;
 		frozen_ = true;

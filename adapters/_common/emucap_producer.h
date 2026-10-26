@@ -190,6 +190,20 @@ public:
 		return false;
 	}
 	virtual uint64_t frame_count() const { return 0; }
+
+	// Savestates by deterministic re-execution (POSIX). A host whose guest is a pure function of
+	// its inputs from a controlled start can implement load_state by restarting itself: when
+	// restarts_to_load() is true, load_state validates the file, makes the Control connection
+	// survive exec() and calls restart_for_load(), which must exec() a fresh emulator process with
+	// the same pid (it returns only on failure). The new process re-runs the boot with the logged
+	// inputs to the saved frame, then calls Producer::start() and Producer::entry() there; start()
+	// finds the handed-off connection in EMUCAP_PRODUCER_HANDOFF, adopts it instead of connecting,
+	// answers the pending load_state once entry() parks, and serves the session from that frame.
+	virtual bool restarts_to_load() const { return false; }
+	virtual bool restart_for_load(const std::vector<uint8_t>& /*payload*/, uint64_t /*frame*/, std::string& error) {
+		error = "restart_for_load is not implemented";
+		return false;
+	}
 };
 
 // Passed as advance()'s deadline: no host-time limit applies to an advance.
@@ -218,6 +232,13 @@ public:
 	uint64_t frame() const { return frame_.load(); }
 	bool quit_requested() const { return quit_.load(); }
 	bool connected() const { return connected_.load(); }
+	// True when this process was started by restart_for_load (EMUCAP_PRODUCER_HANDOFF was set).
+	bool handoff_pending() const { return handoff_fd_ >= 0; }
+	// The frame the handed-off load_state restores (0 without a handoff).
+	uint64_t handoff_frame() const { return handoff_frame_; }
+	// Read EMUCAP_PRODUCER_HANDOFF without starting the transport (hosts call this before boot to
+	// learn the frame to replay to). start() calls it too.
+	void read_handoff();
 
 	// Run a request synchronously on the calling (emulator) thread. Used by tests and --stdio.
 	std::string handle_line_now(const std::string& line);
@@ -236,6 +257,7 @@ private:
 	void transport_main();
 	void service_main();
 	bool serve_connection(int fd);
+	void serve_handoff();
 	std::string local_reply(uint64_t id, const std::string& method, const Json& params, bool& handled);
 	void park();
 	void execute(const std::shared_ptr<Job>& job);
@@ -292,6 +314,17 @@ private:
 	std::mutex rom_mutex_;
 	bool rom_cached_ = false;
 	Json rom_info_;
+
+	// Connection handoff across a restart_for_load exec().
+	std::atomic<int> conn_fd_{-1};
+	bool handoff_read_ = false;
+	int handoff_fd_ = -1;
+	uint64_t handoff_id_ = 0;
+	uint64_t handoff_frame_ = 0;
+	uint64_t handoff_epoch_ = 0;
+	uint64_t handoff_frame_before_ = 0;
+	std::string handoff_sha256_;
+	std::string handoff_path_;
 };
 
 }  // namespace emucap_producer
