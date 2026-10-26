@@ -124,7 +124,7 @@ fn both_reply_orders_are_drained_before_stream_reuse() {
             ),
             2,
             &control,
-            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
         )
         .unwrap()
         .result
@@ -177,7 +177,7 @@ fn cancellation_acknowledgement_alone_never_proves_stop() {
         ),
         2,
         &control,
-        Duration::from_secs(2),
+        Some(Duration::from_secs(2)),
     );
     assert!(
         matches!(result,Err(LinkError::Emulator { ref kind,.. }) if kind=="temporal_unverified")
@@ -207,7 +207,7 @@ fn pre_dispatch_cancellation_and_identity_mismatch_write_nothing() {
             Request::new(1, "step", serde_json::json!({"_control":key})),
             2,
             &control,
-            Duration::from_secs(2)
+            Some(Duration::from_secs(2))
         )
         .is_err());
         writer.shutdown(std::net::Shutdown::Both).unwrap();
@@ -243,7 +243,7 @@ fn parent_admission_drains_cancel_ack_before_following_request() {
             ),
             2,
             &control,
-            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
         )
         .unwrap()
         .result
@@ -292,7 +292,7 @@ fn expired_absolute_deadline_writes_no_native_request() {
         ),
         2,
         &control,
-        Duration::from_secs(2),
+        Some(Duration::from_secs(2)),
     );
     assert!(
         matches!(result,Err(LinkError::Emulator { ref kind,.. }) if kind=="temporal_unverified")

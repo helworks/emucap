@@ -50,17 +50,12 @@ pub struct TcpLink {
     /// 한 deferred 명령(working keepalive 반복)이 점유할 수 있는 전체 벽시계 상한. working 프레임이 매번
     /// consecutive_timeouts를 리셋해 3-timeout 안전장치가 안 걸리므로, 버그·악성 어댑터가 working을 무한히
     /// 흘리면 raw_call이 이 상한만큼만 대기하고 드롭한다(SharedLink mutex 영구 wedge 방지).
-    deferred_deadline: Duration,
+    deferred_deadline: Option<Duration>,
 }
 
 /// 연속 타임아웃이 이 횟수에 도달하면 행으로 간주해 연결을 드롭한다(재수락 유도). 단발 타임아웃은
 /// 무시해 slow-but-alive 어댑터를 죽이지 않는다. 읽기·쓰기 타임아웃이 함께 이 카운터에 쌓인다.
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
-
-/// 한 deferred 명령의 전체 대기 상한(기본값). working keepalive가 매번 consecutive_timeouts를 리셋하므로
-/// 개별 read timeout·3-timeout 가드로는 무한 working 플러드를 못 끊는다 — 이 상한이 총 대기를 유한하게
-/// 만든다. 정상 대용량 step/run_frames(프레임 인자 상한 안)엔 넉넉하고, 무한 플러드만 끊는다.
-const DEFAULT_DEFERRED_DEADLINE: Duration = Duration::from_secs(300);
 
 struct Conn {
     attachment_id: String,
@@ -96,7 +91,7 @@ fn fresh(addr: &str, listener: Option<TcpListener>, timeout: Duration) -> std::i
         runtime_store: super::runtime::RuntimeStore::discover()?,
         runtime_candidates: Vec::new(),
         consecutive_timeouts: 0,
-        deferred_deadline: DEFAULT_DEFERRED_DEADLINE,
+        deferred_deadline: None,
     })
 }
 
@@ -577,8 +572,9 @@ impl TcpLink {
 
     /// deferred 데드라인을 짧게 바꿔 테스트에서 working 플러드 컷오프를 빠르게 검증한다(프로덕션 미포함).
     #[cfg(test)]
+    /// Test hook: cap every deferred call at `d` of host time. Production links have no cap.
     pub(crate) fn set_deferred_deadline(&mut self, d: Duration) {
-        self.deferred_deadline = d;
+        self.deferred_deadline = Some(d);
     }
 }
 

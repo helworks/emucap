@@ -376,6 +376,21 @@ pub struct ProgressCallControl {
     pub temporal_deadline: Option<Instant>,
 }
 
+/// The absolute host deadline of one call, if any. A call has a host deadline only when its caller
+/// asked for one (`max_host_ms`, e.g. a recording budget) or a test installed a link cap; ordinary
+/// and deferred calls wait for their terminal response, the connection closing, or cancellation.
+pub(crate) fn call_host_deadline(
+    max_host_ms: Option<u64>,
+    cap: Option<std::time::Duration>,
+) -> Option<Instant> {
+    let requested = max_host_ms.map(std::time::Duration::from_millis);
+    let budget = match (requested, cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    budget.map(|budget| Instant::now() + budget)
+}
+
 pub type ProgressObserver<'a> = dyn FnMut(&WorkingProgress) -> Result<(), LinkError> + Send + 'a;
 
 impl Capabilities {

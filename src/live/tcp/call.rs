@@ -69,9 +69,14 @@ impl TcpLink {
         result
     }
 
-    fn clamp_socket_deadline(&self, deadline: std::time::Instant) -> Result<(), LinkError> {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let timeout = self.timeout.min(remaining).max(Duration::from_millis(1));
+    fn clamp_socket_deadline(&self, deadline: Option<std::time::Instant>) -> Result<(), LinkError> {
+        let timeout = match deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                self.timeout.min(remaining).max(Duration::from_millis(1))
+            }
+            None => self.timeout,
+        };
         set_socket_timeout(self.conn.as_ref().ok_or(LinkError::NotConnected)?, timeout)
     }
 
@@ -82,15 +87,14 @@ impl TcpLink {
         mut observer: Option<&mut ProgressObserver<'_>>,
         control: Option<&ProgressCallControl>,
     ) -> Result<Value, LinkError> {
-        // Start the admitted host deadline before the request write. Socket reads and writes are
-        // clamped to the remaining time so a short recording deadline cannot be exceeded by the
-        // link's ordinary per-I/O timeout.
-        let call_deadline = control
-            .and_then(|control| control.max_host_ms)
-            .map(Duration::from_millis)
-            .unwrap_or(self.deferred_deadline)
-            .min(self.deferred_deadline);
-        let deadline = std::time::Instant::now() + call_deadline;
+        // A call has a host deadline only when its caller set one (a recording budget). Otherwise
+        // it waits for its terminal response while the peer sends working keepalives, so how long
+        // an operation takes on the host never decides its result. When a deadline exists it starts
+        // before the request write and clamps socket reads and writes.
+        let deadline = super::super::link::call_host_deadline(
+            control.and_then(|control| control.max_host_ms),
+            self.deferred_deadline,
+        );
         self.clamp_socket_deadline(deadline)?;
 
         let id = self.next_id;
@@ -117,7 +121,7 @@ impl TcpLink {
         const MAX_ID_MISMATCH: u32 = 256;
         let mut mismatch = 0u32;
         loop {
-            if std::time::Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 self.consecutive_timeouts = 0;
                 self.drop_conn();
                 return if control.is_some_and(|control| control.cancellation.is_cancelled()) {
@@ -126,8 +130,9 @@ impl TcpLink {
                     Err(LinkError::Timeout)
                 };
             }
-            let read_is_deadline_clamped =
-                deadline.saturating_duration_since(std::time::Instant::now()) <= self.timeout;
+            let read_is_deadline_clamped = deadline.is_some_and(|deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now()) <= self.timeout
+            });
             self.clamp_socket_deadline(deadline)?;
             let read_result = {
                 let conn = self.conn.as_mut().ok_or(LinkError::NotConnected)?;
@@ -225,7 +230,7 @@ impl TcpLink {
                         continue;
                     }
                     if read_is_deadline_clamped {
-                        if std::time::Instant::now() < deadline {
+                        if deadline.is_some_and(|deadline| std::time::Instant::now() < deadline) {
                             continue;
                         }
                         self.consecutive_timeouts = 0;

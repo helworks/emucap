@@ -19,11 +19,6 @@ use super::protocol::{
 /// inner를 버리고 재connect+attach하게 해 자가복구시킨다(TcpLink의 drop+재accept에 대응).
 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 
-/// deferred(working keepalive) 명령의 총 벽시계 상한. working은 성공 read라 consecutive_timeouts를 매번
-/// 리셋해 3-timeout 가드로는 못 끊는다 — 이 상한 초과면 NotConnected로 poison해 LazyBrokerLink가 재attach
-/// 하게 한다(TcpLink의 deferred_deadline 동형).
-const DEFAULT_DEFERRED_DEADLINE: Duration = Duration::from_secs(300);
-
 pub struct BrokerLink {
     reader: BufReader<TcpStream>,
     writer: Mutex<TcpStream>,
@@ -34,7 +29,8 @@ pub struct BrokerLink {
     /// 연속 read 타임아웃 횟수. Ok read 하나로 0 리셋, 임계치면 hung broker로 보고 NotConnected.
     consecutive_timeouts: u32,
     /// deferred 명령의 총 벽시계 상한(working keepalive가 끝없이 와도 유한하게 끊기 위함).
-    deferred_deadline: Duration,
+    /// Test-only host cap for deferred calls; production calls have none.
+    deferred_deadline: Option<Duration>,
     attached_name: String,
     registration_id: u64,
     attachment_id: String,
@@ -139,7 +135,7 @@ fn authenticate_session(
         next_id: 1,
         pending: Vec::new(),
         consecutive_timeouts: 0,
-        deferred_deadline: DEFAULT_DEFERRED_DEADLINE,
+        deferred_deadline: None,
         attached_name: String::new(),
         registration_id: 0,
         attachment_id: super::temporal::fresh_identity(),
@@ -426,7 +422,7 @@ impl BrokerLink {
     /// 테스트용 — deferred 데드라인을 짧게 설정한다(working-flood 컷오프 검증).
     #[cfg(test)]
     pub(crate) fn set_deferred_deadline(&mut self, d: Duration) {
-        self.deferred_deadline = d;
+        self.deferred_deadline = Some(d);
     }
 
     fn raw_call(&mut self, method: &str, params: Value) -> Result<Value, LinkError> {
@@ -491,18 +487,16 @@ impl BrokerLink {
                 .map_err(|_| LinkError::NotConnected)?;
         }
         let mut mismatches = 0u32;
-        // deferred(working) 응답이 끝없이 와도 매 성공 read가 consecutive_timeouts를 리셋해 3-timeout
-        // 가드가 못 끊는다 — 총 벽시계 데드라인으로 유한하게 끊는다. 초과면 NotConnected로 poison해
-        // LazyBrokerLink가 inner를 버리고 재attach하게 한다(SharedLink mutex 무한 wedge 방지).
-        let call_deadline = control
-            .and_then(|control| control.max_host_ms)
-            .map(Duration::from_millis)
-            .unwrap_or(self.deferred_deadline)
-            .min(self.deferred_deadline);
-        let deadline = Instant::now() + call_deadline;
+        // A deferred call waits for its terminal response while the broker keeps sending working
+        // keepalives: how long an operation takes on the host never decides its result. It ends
+        // early only on cancellation, a closed session, a silent broker or a caller budget.
+        let deadline = super::link::call_host_deadline(
+            control.and_then(|control| control.max_host_ms),
+            self.deferred_deadline,
+        );
         let mut abort_sent = false;
         loop {
-            if Instant::now() > deadline {
+            if deadline.is_some_and(|deadline| Instant::now() > deadline) {
                 self.close_session();
                 return if control.is_some_and(|control| control.cancellation.is_cancelled()) {
                     Err(LinkError::Cancelled)

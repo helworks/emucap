@@ -3,7 +3,7 @@
 use super::*;
 use crate::live::link::{AbortRequest, Capabilities, ProgressCallControl, RequestCancellation};
 use crate::live::reconnect::cancellation::OperationKey;
-use crate::live::temporal::{CancellationCapability, MAX_SYNC_OPERATION_MS};
+use crate::live::temporal::CancellationCapability;
 
 // Parent cleanup must run even when the originating tool was cancelled.
 fn parent_control(
@@ -190,12 +190,11 @@ impl<'a> ControlledTool<'a> {
                     method: "cancel_operation".into(),
                     params: key,
                 }),
-                max_host_ms: Some(MAX_SYNC_OPERATION_MS),
+                // The advance runs to its last unit: no host deadline. Only cancellation
+                // (bounded by the producer's stop budget) or a lost connection ends it early.
+                max_host_ms: None,
                 temporal_stop_ms: Some(self.capability.stop_host_ms),
-                temporal_deadline: Some(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_millis(MAX_SYNC_OPERATION_MS),
-                ),
+                temporal_deadline: None,
             };
             self.advance_dispatched = true;
             let old_stop = self.stop_verified;

@@ -2733,3 +2733,49 @@ fn same_listener_reattach_retires_all_previous_token_candidates() {
     assert!(hello.contains("hello"));
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+/// Sends working keepalives for `working_for`, then the terminal response.
+fn fake_lua_slow_terminal(addr: String, ready: std::sync::mpsc::Sender<()>, working_for: Duration) {
+    let stream = connect_peer_after_ready(addr, ready);
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut w = stream;
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap(); // hello
+    write_hello_response(&mut w, &line, &["run_frames"]);
+    let mut l2 = String::new();
+    reader.read_line(&mut l2).unwrap(); // run_frames
+    let id2 = serde_json::from_str::<serde_json::Value>(l2.trim()).unwrap()["id"].clone();
+    let start = std::time::Instant::now();
+    while start.elapsed() < working_for {
+        writeln!(
+            w,
+            r#"{{"id":{id2},"ok":true,"result":{{"status":"working"}}}}"#
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    writeln!(
+        w,
+        r#"{{"id":{id2},"ok":true,"result":{{"status":"completed","count":5}}}}"#
+    )
+    .unwrap();
+}
+
+// A production link has no host cap on a deferred call: an operation that outlasts the per-I/O
+// timeout many times over still returns its terminal result while keepalives arrive.
+#[test]
+fn tcp_link_waits_for_the_terminal_of_a_long_deferred_call() {
+    let _env = lock_env();
+    let mut link = tcp::bind("127.0.0.1:0", Duration::from_millis(200)).unwrap();
+    let addr = link.local_addr().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h =
+        std::thread::spawn(move || fake_lua_slow_terminal(addr, tx, Duration::from_millis(1500)));
+    rx.recv().unwrap();
+    let r = link.call("run_frames", serde_json::json!({ "n": 5 }));
+    assert_eq!(
+        r.expect("a slow deferred call must complete")["status"],
+        "completed"
+    );
+    h.join().unwrap();
+}

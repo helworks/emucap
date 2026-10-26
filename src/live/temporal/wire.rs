@@ -27,11 +27,13 @@ impl SocketTimeouts {
         &self,
         reader: &TcpStream,
         writer: &TcpStream,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(), LinkError> {
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
+        let remaining = deadline.map_or(POLL, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        });
         reader
             .set_read_timeout(Some(remaining.min(POLL)))
             .map_err(unverified)?;
@@ -69,7 +71,7 @@ pub(crate) fn exchange(
     request: Request,
     abort_id: u64,
     control: &ProgressCallControl,
-    max_host: Duration,
+    max_host: Option<Duration>,
 ) -> Result<TerminalResponse, LinkError> {
     let timeouts = SocketTimeouts::capture(reader.get_ref(), writer)?;
     let result = exchange_inner(
@@ -87,7 +89,7 @@ fn exchange_inner(
     request: Request,
     abort_id: u64,
     control: &ProgressCallControl,
-    max_host: Duration,
+    max_host: Option<Duration>,
     timeouts: &SocketTimeouts,
 ) -> Result<TerminalResponse, LinkError> {
     let stop_ms = control
@@ -127,18 +129,14 @@ fn exchange_inner(
     if control.cancellation.is_cancelled() {
         return Err(LinkError::Cancelled);
     }
-    let operation_budget = control
-        .max_host_ms
-        .map(Duration::from_millis)
-        .unwrap_or(max_host)
-        .min(max_host);
-    let relative_deadline = Instant::now() + operation_budget;
-    let operation_deadline = control
-        .temporal_deadline
-        .map_or(relative_deadline, |deadline| {
-            deadline.min(relative_deadline)
-        });
-    if Instant::now() >= operation_deadline {
+    // An advance has no host deadline unless its caller set one: it ends at its terminal, on
+    // cancellation (bounded by the stop budget below) or when the connection closes.
+    let relative_deadline = crate::live::link::call_host_deadline(control.max_host_ms, max_host);
+    let operation_deadline = match (control.temporal_deadline, relative_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    if operation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return Err(unverified("temporal deadline expired before dispatch"));
     }
     timeouts.clamp(reader.get_ref(), writer, operation_deadline)?;
@@ -150,8 +148,11 @@ fn exchange_inner(
     let mut terminal: Option<Response> = None;
     let mut mismatches = 0;
     loop {
-        let deadline = stop_deadline.map_or(operation_deadline, |at| at.min(operation_deadline));
-        if Instant::now() >= deadline {
+        let deadline = match (stop_deadline, operation_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(unverified(
                 "host deadline expired before terminal/abort drain",
             ));
@@ -186,7 +187,8 @@ fn exchange_inner(
                 return Err(unverified("shared cancellation deadline already expired"));
             }
             stop_deadline = Some(at);
-            timeouts.clamp(reader.get_ref(), writer, at.min(operation_deadline))?;
+            let drain = operation_deadline.map_or(at, |deadline| at.min(deadline));
+            timeouts.clamp(reader.get_ref(), writer, Some(drain))?;
             writer
                 .write_all(
                     to_line(&Request::new(abort_id, &abort.method, abort.params.clone()))
