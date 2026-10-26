@@ -608,6 +608,7 @@ fn lazy_broker_link_reloads_auth_token_on_reconnect() {
 fn broker_link_preserves_partial_reply_across_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
+    let (release, wait) = std::sync::mpsc::channel();
     let h = std::thread::spawn(move || {
         let (s, _) = listener.accept().unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
@@ -623,12 +624,11 @@ fn broker_link_preserves_partial_reply_across_timeout() {
         let mut c = String::new();
         r.read_line(&mut c).unwrap();
         let id1 = serde_json::from_str::<serde_json::Value>(c.trim()).unwrap()["id"].clone();
-        // 응답 앞 절반만(개행 없음) → 클라 read 타임아웃 유발(timeout=120ms). 완성은 1회 타임아웃
-        // 뒤·연속 임계치(3회) 전에 오도록 170ms에 보낸다(M3 self-heal와 간섭 않게).
+        // Hold the incomplete response until the client has actually observed a timeout.
+        // A sleep can finish before the reader is scheduled under build/test load.
         write!(w, r#"{{"id":{id1},"ok":true,"resu"#).unwrap();
         w.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(170)); // 1회 타임아웃 경계 확보(120ms<170ms<360ms)
-                                                        // 나머지 절반 + 개행(=#1 응답 완성). 클라의 다음 호출에선 id 불일치로 버려진다.
+        wait.recv().unwrap();
         writeln!(w, r#"lt":{{"connected":true}}}}"#).unwrap();
         // 이후 오는 status마다 n=2로 응답(각 호출이 자기 id 응답을 결국 받게 — 데드라인 없는 demux).
         loop {
@@ -658,6 +658,11 @@ fn broker_link_preserves_partial_reply_across_timeout() {
         Duration::from_millis(120),
     )
     .unwrap();
+    assert!(matches!(
+        link.call("status", serde_json::json!({})),
+        Err(LinkError::Timeout)
+    ));
+    release.send(()).unwrap();
     // 반복 호출: 쪼개진 #1은 타임아웃되고 pending에 보존된다. 이어 읽기로 결국 유효 응답을 받아야 하고,
     // 절대 Protocol(desync)로 깨지면 안 된다.
     let mut ok = false;

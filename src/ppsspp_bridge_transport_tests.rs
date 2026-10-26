@@ -381,8 +381,9 @@ fn pacing_reply_timeout_keeps_bridge_retired_after_late_native_success() {
         let setter = read_json(socket);
         assert_eq!(setter["event"], "emucap.pacing");
         assert_eq!(setter["percent"], 50);
-        // Controlled native commit precedes the lost reply; no native rollback is attempted.
-        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Controlled native commit precedes the lost reply; release it only after the client
+        // has observed the lost reply. A second host deadline would race that observation.
+        wait.recv().unwrap();
         socket
             .send(Message::Text(
                 json!({"event":"emucap.pacing","ticket":setter["ticket"],
@@ -397,14 +398,16 @@ fn pacing_reply_timeout_keeps_bridge_retired_after_late_native_success() {
             .unwrap();
         sent.send(()).unwrap();
     });
+    // The lost reply is enforced by the channel above, not by how quickly the local WebSocket
+    // handshake happens under load from emulator builds.
     let ws =
-        TungsteniteWs::connect(port, Duration::from_millis(100), TEST_NATIVE_DEBUG_TOKEN).unwrap();
+        TungsteniteWs::connect(port, Duration::from_secs(2), TEST_NATIVE_DEBUG_TOKEN).unwrap();
     let mut bridge = PpssppBridge::new(ws);
     let result = bridge.execution_speed(&json!({"mode":"limited","percent":50}));
     assert!(result.is_err());
     assert!(bridge.control_unverified && bridge.backend_terminal());
     release.send(()).unwrap();
-    delivered.recv_timeout(Duration::from_secs(2)).unwrap();
+    delivered.recv().unwrap();
     let _ = bridge.ws.drain_events();
     assert!(
         bridge.control_unverified && bridge.backend_terminal(),
