@@ -240,7 +240,6 @@ fn verify_with(
         &prepared,
         &memory_observe(),
         2,
-        regression_deadline(),
         resolve,
     )
 }
@@ -323,13 +322,13 @@ fn regression_uses_the_same_rom_identity_as_get_rom_info() {
     case.rom.sha1 = identity.tracking_id();
     let prepared = prepare_case(&dir, &case).unwrap();
     let mut link = det_link_with_rom(cue_rom_info());
-    let verdict = run_prepared_case(&mut link, &prepared, regression_deadline(), &resolve);
+    let verdict = run_prepared_case(&mut link, &prepared, &resolve);
     assert_ne!(verdict, regression::Verdict::RomMismatch);
 
     case.rom.sha1 = CUE_FILE_SHA1.into();
     let prepared = prepare_case(&dir, &case).unwrap();
     let mut link = det_link_with_rom(cue_rom_info());
-    let verdict = run_prepared_case(&mut link, &prepared, regression_deadline(), &resolve);
+    let verdict = run_prepared_case(&mut link, &prepared, &resolve);
     assert_eq!(verdict, regression::Verdict::RomMismatch);
 }
 
@@ -1265,39 +1264,30 @@ fn input_replay_cleanup_failure_is_fail_loud_and_attempts_remaining_cleanup() {
 }
 
 #[test]
-fn input_replay_deadline_runs_terminal_cleanup() {
+fn input_replay_verdict_does_not_depend_on_host_time() {
+    // A replay is bounded by its movie's advances, never by host time: a backend that stalls
+    // between calls yields the same verdict as a fast one.
+    let methods = [
+        "reset",
+        "pause",
+        "set_input",
+        "step",
+        "read_memory",
+        "clear_all_breakpoints",
+    ];
     let (_tmp, case_dir, case) = input_replay_case();
     let prepared = prepare_case(&case_dir, &case).unwrap();
-    let mut link = Pc98InputReplayLink::new(
-        &[
-            "reset",
-            "pause",
-            "set_input",
-            "step",
-            "read_memory",
-            "clear_all_breakpoints",
-        ],
-        "01",
-    )
-    // reset is call 1 and replay pause is call 2. Expire after pause so the body fails through the
-    // same terminal cleanup path used by backend errors.
-    .with_delay_after_call(2, std::time::Duration::from_millis(250));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-
-    let verdict = run_prepared_case(
-        &mut link,
-        &prepared,
-        deadline,
-        &super::unbound_content_identity,
-    );
+    let mut fast = Pc98InputReplayLink::new(&methods, "01");
+    let fast_verdict = run_prepared_case(&mut fast, &prepared, &super::unbound_content_identity);
+    let mut slow = Pc98InputReplayLink::new(&methods, "01")
+        .with_delay_after_call(2, std::time::Duration::from_millis(250));
+    let slow_verdict = run_prepared_case(&mut slow, &prepared, &super::unbound_content_identity);
     assert!(
-        matches!(verdict, regression::Verdict::ReproError(ref error) if error.contains("regression operation exceeded")),
-        "deadline must fail the replay: {verdict:?}"
+        !matches!(fast_verdict, regression::Verdict::ReproError(_)),
+        "the fast replay must complete: {fast_verdict:?}"
     );
-    assert_eq!(
-        &link.calls[link.calls.len() - 3..],
-        &["set_input", "clear_all_breakpoints", "pause"]
-    );
+    assert_eq!(slow_verdict, fast_verdict, "host time must not change the verdict");
+    assert_eq!(slow.calls, fast.calls, "a slow backend must see the same call sequence");
 }
 
 #[test]

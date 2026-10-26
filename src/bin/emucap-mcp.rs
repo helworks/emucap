@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use emucap::live::broker_link;
 use emucap::live::continuity;
@@ -57,8 +57,8 @@ use crate::launch::{apply_task_entry_transition, make_launch, make_launch_plan};
 use crate::reattach::make_reattach;
 use crate::regression::{
     default_session_port, determinism_preflight_failure, ensure_capabilities_loaded,
-    ensure_capabilities_loaded_before, parse_observe_spec, prepare_case, prepare_suite,
-    regression_deadline, run_prepared_case, verify_determinism_prepared_core, DetOutcome,
+    parse_observe_spec, prepare_case, prepare_suite, run_prepared_case,
+    verify_determinism_prepared_core, DetOutcome,
 };
 use crate::status::{
     apply_capability_revision, content_identity_for_rom_info, make_bootstrap_value,
@@ -912,12 +912,11 @@ impl Emucap {
             Ok(planned) => planned,
             Err(e) => return link_error_result(LinkError::Protocol(e)),
         };
-        let deadline = regression_deadline();
         let mut l = self.link();
-        if let Err(e) = ensure_capabilities_loaded_before(&mut *l, deadline) {
+        if let Err(e) = ensure_capabilities_loaded(&mut *l) {
             return link_error_result(e);
         }
-        let started_running = match analysis_started_running(&mut *l, deadline) {
+        let started_running = match analysis_started_running(&mut *l) {
             Ok(value) => value,
             Err(error) => return link_error_result(error),
         };
@@ -926,7 +925,7 @@ impl Emucap {
         let mut results = Vec::new();
         for planned_case in &planned {
             let verdict = match &planned_case.prepared {
-                Ok(prepared) => run_prepared_case(&mut *l, prepared, deadline, &resolve),
+                Ok(prepared) => run_prepared_case(&mut *l, prepared, &resolve),
                 Err(verdict) => verdict.clone(),
             };
             results.push(regression::CaseResult {
@@ -973,18 +972,17 @@ impl Emucap {
         let result = match prepared {
             Err(verdict) => determinism_preflight_failure(verdict, replays),
             Ok(prepared) => {
-                let deadline = regression_deadline();
                 let mut l = self.link();
-                if let Err(e) = ensure_capabilities_loaded_before(&mut *l, deadline) {
+                if let Err(e) = ensure_capabilities_loaded(&mut *l) {
                     return link_error_result(e);
                 }
-                let started_running = match analysis_started_running(&mut *l, deadline) {
+                let started_running = match analysis_started_running(&mut *l) {
                     Ok(value) => value,
                     Err(error) => return link_error_result(error),
                 };
                 let resolve = analysis_content_identity_resolver(&*l);
                 let r = verify_determinism_prepared_core(
-                    &mut *l, &prepared, &observe, replays, deadline, &resolve,
+                    &mut *l, &prepared, &observe, replays, &resolve,
                 );
                 if let Err(error) = restore_analysis_execution(&mut *l, started_running) {
                     return link_error_result(error);
@@ -1021,16 +1019,7 @@ fn analysis_content_identity_resolver(
 }
 
 // Analysis may replay from reset or a snapshot; preserve execution mode, not guest state.
-fn analysis_started_running(
-    link: &mut dyn EmulatorLink,
-    deadline: Instant,
-) -> Result<bool, LinkError> {
-    if Instant::now() >= deadline {
-        return Err(LinkError::Protocol(format!(
-            "regression operation exceeded {} ms",
-            emucap::live::temporal::MAX_SYNC_OPERATION_MS
-        )));
-    }
+fn analysis_started_running(link: &mut dyn EmulatorLink) -> Result<bool, LinkError> {
     let status = link.call("status", serde_json::json!({}))?;
     match status.get("state").and_then(serde_json::Value::as_str) {
         Some("running") => Ok(true),

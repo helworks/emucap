@@ -3,7 +3,6 @@ use crate::analysis::regression;
 use crate::live::link::{EmulatorLink, LinkError};
 use crate::live::tools;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 pub use crate::analysis::regression::{load_case, load_suite, CaseResult, Summary};
 
@@ -70,10 +69,6 @@ impl PreparedCase {
 pub struct PlannedCase {
     pub id: String,
     pub prepared: Result<PreparedCase, regression::Verdict>,
-}
-
-pub fn regression_deadline() -> Instant {
-    Instant::now() + crate::live::temporal::MAX_SYNC_OPERATION_TIME
 }
 
 #[derive(Debug)]
@@ -265,31 +260,11 @@ pub fn prepare_suite(cases: &[(PathBuf, regression::Case)]) -> Result<Vec<Planne
     Ok(planned)
 }
 
-fn deadline_error() -> LinkError {
-    LinkError::Protocol(format!(
-        "regression operation exceeded {} ms",
-        crate::live::temporal::MAX_SYNC_OPERATION_MS
-    ))
-}
-
-fn call_before_deadline(
-    link: &mut dyn EmulatorLink,
-    deadline: Instant,
-    method: &str,
-    params: serde_json::Value,
-) -> Result<serde_json::Value, LinkError> {
-    if Instant::now() >= deadline {
-        return Err(deadline_error());
-    }
-    link.call(method, params)
-}
-
 /// 한 번의 재생 + 관측. InputReplay는 frozen observe_hash, Savestate+Memory는 원자 probe.
 fn run_repro_observe(
     link: &mut dyn EmulatorLink,
     prepared: &PreparedCase,
     observe: &crate::track::observe::ObserveSpec,
-    deadline: Instant,
 ) -> Result<crate::track::observe::ObserveOutcome, DetOutcome> {
     use crate::track::observe::{observe_hash, sha256_hex, ObserveOutcome, ObserveSpec};
     match &prepared.case.repro {
@@ -311,12 +286,6 @@ fn run_repro_observe(
                     "invalid_payload: missing preflighted state".into(),
                 ));
             };
-            if Instant::now() >= deadline {
-                return Err(DetOutcome::MeasurementInvalid(format!(
-                    "repro_error: {}",
-                    deadline_error()
-                )));
-            }
             // probe_bytes는 length 1~8 제약 없음 — dummy op/value Predicate.
             let pred = Predicate {
                 memory_type: memory_type.clone(),
@@ -362,7 +331,7 @@ fn run_repro_observe(
                 )));
             }
             if start != "reset" {
-                match load_state_replay_supported(link, deadline) {
+                match load_state_replay_supported(link) {
                     Ok(true) => {}
                     Ok(false) => {
                         return Err(DetOutcome::Unsupported(
@@ -379,20 +348,17 @@ fn run_repro_observe(
                     "invalid_payload: missing preflighted movie".into(),
                 ));
             };
-            validate_movie_axes(link, movie, deadline).map_err(DetOutcome::MeasurementInvalid)?;
+            validate_movie_axes(link, movie).map_err(DetOutcome::MeasurementInvalid)?;
             // 시작 복원(케이스 격리)
             let start_res = if start == "reset" {
-                call_before_deadline(link, deadline, "reset", serde_json::json!({})).map(|_| ())
+                link.call("reset", serde_json::json!({})).map(|_| ())
             } else {
                 let Some(mss) = prepared.replay_start_path.as_ref() else {
                     return Err(DetOutcome::MeasurementInvalid(
                         "invalid_payload: missing preflighted replay state".into(),
                     ));
                 };
-                call_before_deadline(
-                    link,
-                    deadline,
-                    "load_state",
+                link.call("load_state",
                     serde_json::json!({"path": mss.to_string_lossy()}),
                 )
                 .map(|_| ())
@@ -403,7 +369,7 @@ fn run_repro_observe(
             // frozen 재생 → 종점 observe_hash(capability 선검사 통과 → 여기 에러는 측정 무효)
             let mut obs =
                 |l: &mut dyn EmulatorLink| observe_hash(l, observe).map_err(|e| e.to_string());
-            match replay_movie_observe(link, movie, anchor.as_ref(), &mut obs, deadline) {
+            match replay_movie_observe(link, movie, anchor.as_ref(), &mut obs) {
                 Ok(Some(o)) => Ok(o),
                 Ok(None) => Err(DetOutcome::MeasurementInvalid("anchor_miss".into())),
                 Err(e) => Err(DetOutcome::MeasurementInvalid(format!("repro_error: {e}"))),
@@ -460,7 +426,6 @@ pub fn verify_determinism_core(
         &prepared,
         observe,
         replays,
-        regression_deadline(),
         &unbound_content_identity,
     )
 }
@@ -489,7 +454,6 @@ pub fn verify_determinism_prepared_core(
     prepared: &PreparedCase,
     observe: &crate::track::observe::ObserveSpec,
     replays: u32,
-    deadline: Instant,
     resolve: &ContentIdentityResolver<'_>,
 ) -> DetResult {
     debug_assert!(
@@ -518,7 +482,7 @@ pub fn verify_determinism_prepared_core(
     }
     // rom 대조(get_rom_info 가용 시). 불일치는 측정 무효.
     if has_method(link, "get_rom_info") {
-        let invalid = match check_rom_identity(link, deadline, &prepared.case.rom.sha1, resolve) {
+        let invalid = match check_rom_identity(link, &prepared.case.rom.sha1, resolve) {
             RomCheck::Passed => None,
             RomCheck::Mismatch => Some("rom_mismatch".to_string()),
             RomCheck::Unavailable(reason) => Some(format!("rom_identity_unavailable: {reason}")),
@@ -535,7 +499,7 @@ pub fn verify_determinism_prepared_core(
     let mut hashes = Vec::new();
     let mut observe_kind = String::new();
     for _ in 0..replays {
-        match run_repro_observe(link, prepared, observe, deadline) {
+        match run_repro_observe(link, prepared, observe) {
             Ok(o) => {
                 observe_kind = o.kind_used.clone();
                 hashes.push(o.sha256);
@@ -594,11 +558,10 @@ enum RomCheck {
 /// call or an adapter without a usable identity yet skips the check, as before.
 fn check_rom_identity(
     link: &mut dyn EmulatorLink,
-    deadline: Instant,
     expected: &str,
     resolve: &ContentIdentityResolver<'_>,
 ) -> RomCheck {
-    let Ok(info) = call_before_deadline(link, deadline, "get_rom_info", serde_json::json!({}))
+    let Ok(info) = link.call("get_rom_info", serde_json::json!({}))
     else {
         return RomCheck::Passed;
     };
@@ -625,7 +588,6 @@ pub fn run_one_case(
     run_prepared_case(
         link,
         &prepared,
-        regression_deadline(),
         &unbound_content_identity,
     )
 }
@@ -633,11 +595,10 @@ pub fn run_one_case(
 pub fn run_prepared_case(
     link: &mut dyn EmulatorLink,
     prepared: &PreparedCase,
-    deadline: Instant,
     resolve: &ContentIdentityResolver<'_>,
 ) -> regression::Verdict {
     let case = &prepared.case;
-    if let Err(e) = ensure_capabilities_loaded_before(link, deadline) {
+    if let Err(e) = ensure_capabilities_loaded(link) {
         return regression::Verdict::ReproError(format!("{e}"));
     }
     // rom 대조(get_rom_info를 advertise하는 어댑터만 — capability 체크로 분기). 불일치는 합산 제외.
@@ -647,7 +608,7 @@ pub fn run_prepared_case(
         .iter()
         .any(|m| m == "get_rom_info")
     {
-        match check_rom_identity(link, deadline, &case.rom.sha1, resolve) {
+        match check_rom_identity(link, &case.rom.sha1, resolve) {
             RomCheck::Passed => {}
             RomCheck::Mismatch => return regression::Verdict::RomMismatch,
             RomCheck::Unavailable(reason) => {
@@ -663,9 +624,6 @@ pub fn run_prepared_case(
             let Some(mss) = prepared.state_path.as_ref() else {
                 return regression::Verdict::Invalid("missing preflighted savestate path".into());
             };
-            if Instant::now() >= deadline {
-                return regression::Verdict::ReproError(deadline_error().to_string());
-            }
             // 원자적 probe(load→진행→읽기). 비결정론·네트워크 갭 없음. 바이트로 invalid_read 검증.
             match bisect::probe_bytes(
                 link,
@@ -698,7 +656,7 @@ pub fn run_prepared_case(
                 return regression::Verdict::Unsupported;
             }
             if start != "reset" {
-                match load_state_replay_supported(link, deadline) {
+                match load_state_replay_supported(link) {
                     Ok(true) => {}
                     Ok(false) => return regression::Verdict::Unsupported,
                     Err(e) => return regression::Verdict::ReproError(e),
@@ -707,20 +665,17 @@ pub fn run_prepared_case(
             let Some(movie) = prepared.movie.as_ref() else {
                 return regression::Verdict::Invalid("missing preflighted movie".into());
             };
-            if let Err(error) = validate_movie_axes(link, movie, deadline) {
+            if let Err(error) = validate_movie_axes(link, movie) {
                 return regression::Verdict::Invalid(error);
             }
             // 시작점 복원(케이스 격리)
             let start_res = if start == "reset" {
-                call_before_deadline(link, deadline, "reset", serde_json::json!({})).map(|_| ())
+                link.call("reset", serde_json::json!({})).map(|_| ())
             } else {
                 let Some(mss) = prepared.replay_start_path.as_ref() else {
                     return regression::Verdict::Invalid("missing preflighted replay state".into());
                 };
-                call_before_deadline(
-                    link,
-                    deadline,
-                    "load_state",
+                link.call("load_state",
                     serde_json::json!({"path": mss.to_string_lossy()}),
                 )
                 .map(|_| ())
@@ -729,7 +684,7 @@ pub fn run_prepared_case(
                 return regression::Verdict::ReproError(format!("{e}"));
             }
             // frozen에서 무비를 프레임별로 적용(자유 실행 누수 차단)
-            match replay_movie_and_read(link, movie, anchor.as_ref(), &case.predicate, deadline) {
+            match replay_movie_and_read(link, movie, anchor.as_ref(), &case.predicate) {
                 Ok(Some(bytes)) => regression::evaluate(&bytes, &case.predicate, case.expect),
                 Ok(None) => regression::Verdict::DriftSuspected, // 앵커 미히트
                 Err(e) => regression::Verdict::ReproError(e),
@@ -739,15 +694,8 @@ pub fn run_prepared_case(
 }
 
 pub fn ensure_capabilities_loaded(link: &mut dyn EmulatorLink) -> Result<(), LinkError> {
-    ensure_capabilities_loaded_before(link, regression_deadline())
-}
-
-pub fn ensure_capabilities_loaded_before(
-    link: &mut dyn EmulatorLink,
-    deadline: Instant,
-) -> Result<(), LinkError> {
     if link.capabilities().methods.is_empty() {
-        call_before_deadline(link, deadline, "status", serde_json::json!({}))?;
+        link.call("status", serde_json::json!({}))?;
     }
     Ok(())
 }
@@ -771,12 +719,11 @@ fn missing_methods(link: &dyn EmulatorLink, methods: &[&str]) -> Vec<String> {
 
 fn load_state_replay_supported(
     link: &mut dyn EmulatorLink,
-    deadline: Instant,
 ) -> Result<bool, String> {
     if !has_method(link, "status") {
         return Ok(true);
     }
-    let status = call_before_deadline(link, deadline, "status", serde_json::json!({}))
+    let status = link.call("status", serde_json::json!({}))
         .map_err(|e| e.to_string())?;
     let Some(state_restore) = status.get("state_restore") else {
         return Ok(true);
@@ -803,12 +750,11 @@ pub fn default_session_port(emu_port: u16) -> u16 {
 fn validate_movie_axes(
     link: &mut dyn EmulatorLink,
     movie: &regression::Movie,
-    deadline: Instant,
 ) -> Result<(), String> {
     if movie.frames.iter().all(|f| f.axes.is_empty()) {
         return Ok(());
     }
-    let status = call_before_deadline(link, deadline, "status", serde_json::json!({}))
+    let status = link.call("status", serde_json::json!({}))
         .map_err(|e| e.to_string())?;
     for frame in &movie.frames {
         crate::live::controller_input::validate_controller_axes(&status, 0, &frame.axes)?;
@@ -855,14 +801,13 @@ fn replay_movie_observe<T>(
     movie: &regression::Movie,
     anchor: Option<&Predicate>,
     observe: &mut dyn FnMut(&mut dyn EmulatorLink) -> Result<T, String>,
-    deadline: Instant,
 ) -> Result<Option<T>, String> {
     validate_movie_frames(movie)?;
-    validate_movie_axes(link, movie, deadline)?;
-    call_before_deadline(link, deadline, "pause", serde_json::json!({}))
+    validate_movie_axes(link, movie)?;
+    link.call("pause", serde_json::json!({}))
         .map_err(|e| e.to_string())?;
     let launch_id = link.capabilities().identity.launch_id.clone();
-    let outcome = replay_movie_body(link, movie, anchor, observe, deadline);
+    let outcome = replay_movie_body(link, movie, anchor, observe);
     let cleanup = cleanup_replay(link, launch_id.as_deref());
     crate::live::temporal::finish_with_cleanup(outcome, cleanup, |primary, cleanup| match primary {
         Some(primary) => format!("{primary}; {cleanup}"),
@@ -875,31 +820,24 @@ fn replay_movie_body<T>(
     movie: &regression::Movie,
     anchor: Option<&Predicate>,
     observe: &mut dyn FnMut(&mut dyn EmulatorLink) -> Result<T, String>,
-    deadline: Instant,
 ) -> Result<Option<T>, String> {
     let to_e = |e: LinkError| e.to_string();
     if let Some(a) = anchor {
         // arming 전에 직전 활동(예: 회귀 루프의 이전 케이스·verify_determinism 반복)이 남긴 stale BP·
         // 이벤트를 비운다 — 실패를 무시하면 옛 이벤트를 현재 anchor로 오인할 수 있으므로 fail-loud다.
-        call_before_deadline(
-            link,
-            deadline,
-            "clear_all_breakpoints",
+        link.call("clear_all_breakpoints",
             serde_json::json!({}),
         )
         .map_err(to_e)?;
-        call_before_deadline(link, deadline, "poll_events", serde_json::json!({})).map_err(to_e)?;
-        call_before_deadline(
-            link,
-            deadline,
-            "set_breakpoint",
+        link.call("poll_events", serde_json::json!({})).map_err(to_e)?;
+        link.call("set_breakpoint",
             serde_json::json!({
                 "kind": "exec", "memory_type": a.memory_type,
                 "start": a.address, "end": a.address, "pause_on_hit": true
             }),
         )
         .map_err(to_e)?;
-        if let Some(v) = poll_anchor_observe(link, observe, deadline)? {
+        if let Some(v) = poll_anchor_observe(link, observe)? {
             return Ok(Some(v));
         }
     }
@@ -908,18 +846,15 @@ fn replay_movie_body<T>(
     for mf in &movie.frames {
         while next < mf.frame {
             // 사이 프레임은 입력 없이 진행
-            call_before_deadline(
-                link,
-                deadline,
-                "set_input",
+            link.call("set_input",
                 serde_json::json!({"buttons": empty}),
             )
             .map_err(to_e)?;
-            call_before_deadline(link, deadline, "step", serde_json::json!({"frames": 1}))
+            link.call("step", serde_json::json!({"frames": 1}))
                 .map_err(to_e)?;
             next += 1;
             if anchor.is_some() {
-                if let Some(v) = poll_anchor_observe(link, observe, deadline)? {
+                if let Some(v) = poll_anchor_observe(link, observe)? {
                     return Ok(Some(v));
                 }
             }
@@ -928,21 +863,18 @@ fn replay_movie_body<T>(
         if !mf.axes.is_empty() {
             input["axes"] = serde_json::json!(mf.axes);
         }
-        call_before_deadline(link, deadline, "set_input", input).map_err(to_e)?;
-        call_before_deadline(link, deadline, "step", serde_json::json!({"frames": 1}))
+        link.call("set_input", input).map_err(to_e)?;
+        link.call("step", serde_json::json!({"frames": 1}))
             .map_err(to_e)?;
         next += 1;
         if anchor.is_some() {
-            if let Some(v) = poll_anchor_observe(link, observe, deadline)? {
+            if let Some(v) = poll_anchor_observe(link, observe)? {
                 return Ok(Some(v));
             }
         }
     }
     if anchor.is_some() {
         return Ok(None); // 앵커 미히트 = drift/측정 무효
-    }
-    if Instant::now() >= deadline {
-        return Err(deadline_error().to_string());
     }
     Ok(Some(observe(link)?))
 }
@@ -970,9 +902,8 @@ fn cleanup_replay(
 fn poll_anchor_observe<T>(
     link: &mut dyn EmulatorLink,
     observe: &mut dyn FnMut(&mut dyn EmulatorLink) -> Result<T, String>,
-    deadline: Instant,
 ) -> Result<Option<T>, String> {
-    let ev = call_before_deadline(link, deadline, "poll_events", serde_json::json!({}))
+    let ev = link.call("poll_events", serde_json::json!({}))
         .map_err(|e| e.to_string())?;
     if ev
         .get("events")
@@ -980,9 +911,6 @@ fn poll_anchor_observe<T>(
         .map(|a| !a.is_empty())
         .unwrap_or(false)
     {
-        if Instant::now() >= deadline {
-            return Err(deadline_error().to_string());
-        }
         let v = observe(link)?;
         return Ok(Some(v));
     }
@@ -994,21 +922,16 @@ fn replay_movie_and_read(
     movie: &regression::Movie,
     anchor: Option<&Predicate>,
     target: &Predicate,
-    deadline: Instant,
 ) -> Result<Option<Vec<u8>>, String> {
-    let mut obs = |l: &mut dyn EmulatorLink| read_target(l, target, deadline);
-    replay_movie_observe(link, movie, anchor, &mut obs, deadline)
+    let mut obs = |l: &mut dyn EmulatorLink| read_target(l, target);
+    replay_movie_observe(link, movie, anchor, &mut obs)
 }
 
 fn read_target(
     link: &mut dyn EmulatorLink,
     p: &Predicate,
-    deadline: Instant,
 ) -> Result<Vec<u8>, String> {
-    let r = call_before_deadline(
-        link,
-        deadline,
-        "read_memory",
+    let r = link.call("read_memory",
         serde_json::json!({
             "memory_type": p.memory_type, "address": p.address, "length": p.length
         }),
