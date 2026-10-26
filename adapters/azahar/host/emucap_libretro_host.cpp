@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <string>
 #include <thread>
@@ -462,6 +463,11 @@ int main(int argc, char** argv) {
 	g.options["citra_use_cpu_jit"] = "enabled";
 	g.options["citra_audio_emulation"] = "hle";
 	if (!std::getenv("EMUCAP_FIXED_TIME")) setenv("EMUCAP_FIXED_TIME", "946681277", 1);
+	// Deterministic mode (patches/0003): async HLE operations complete in emulated time and
+	// console-unique data comes from fixed seeds. The RTC epoch math uses mktime, so pin the zone.
+	if (!std::getenv("EMUCAP_DETERMINISTIC")) setenv("EMUCAP_DETERMINISTIC", "1", 1);
+	setenv("TZ", "UTC", 1);
+	tzset();
 
 	if (!load_core(core_path)) return 1;
 	load_exports();

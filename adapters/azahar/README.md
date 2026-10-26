@@ -24,6 +24,13 @@ Patches (applied to the work tree only):
 - `0002-emucap-debug-exports.patch`: C exports (`emucap_fcram_*`, `emucap_read_vaddr`,
   `emucap_cpu_*`) that the host resolves with `dlsym` for physical FCRAM, process virtual memory
   and ARM11 registers. The libretro memory map alone only publishes VMAs that exist at load time.
+- `0003-emucap-deterministic-mode.patch`: when `EMUCAP_DETERMINISTIC` is set (the host sets it),
+  async HLE operations (file reads and opens, AM scans) run on the emulation thread and wake the
+  guest after their emulated delay only (Azahar's `deterministic_async_operations`; the FS read and
+  open delays no longer subtract measured host time); console unique data, the MAC address and
+  ECC/RSA nonces come from fixed-seed AES-OFB generators instead of the host entropy pool; the
+  emulator host-tick SVC reports emulated time; and the savestate drain of pending async work is
+  bounded by emulated loop iterations instead of 5 s of host time.
 
 ## Machine files
 
@@ -47,6 +54,10 @@ card the title writes to.
 - Savestates are the core's `retro_serialize` payload plus the held buttons. Serialization drains
   pending HLE async operations first (the core runs its loop for that), so a save can advance
   emulated time slightly when async work is pending.
+- Determinism: with patches 0001 and 0003 nothing in a managed generation reads host time, host
+  entropy or host thread timing, so a `start_frozen` cold boot is identical across launches
+  (screens, registers, full FCRAM) and replays from a savestate match the live run. The host also
+  pins `TZ=UTC` because the shared-page clock converts through `mktime`.
 
 ## License
 
