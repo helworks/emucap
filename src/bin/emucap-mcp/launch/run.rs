@@ -584,7 +584,6 @@ pub(crate) fn make_launch(
     }
     let ready_status = match wait_for_adapter_ready(
         link,
-        adapter_ready_timeout(adapter),
         || {
             let emulator_state = manifest.process_state();
             let bridge_state = manifest.bridge_process_state();
@@ -605,6 +604,7 @@ pub(crate) fn make_launch(
                 Ok(true)
             }
         },
+        launch_cancelled,
     ) {
         Ok(status) => status,
         Err(error) => {
@@ -754,28 +754,44 @@ fn record_token_cleanup_error(outcome: &mut serde_json::Value, error: Option<Str
     }
 }
 
-pub(super) fn adapter_ready_timeout(adapter: &str) -> std::time::Duration {
-    // Mesen starts an Avalonia window and then loads the command-line Lua script. On macOS a cold
-    // display wake can make that path exceed the generic bridge budget even though the process is
-    // healthy. Both built-in and fallback paths use the same bounded 30-second budget; the
-    // built-in path additionally polls authenticated adapter readiness and process liveness.
-    if adapter == "mesen2" || adapter == "xemu" {
-        std::time::Duration::from_secs(30)
-    } else {
-        std::time::Duration::from_secs(15)
-    }
+thread_local! {
+    /// Cancellation of the launch request this thread is serving (set by the launch tool).
+    static LAUNCH_CANCELLATION: std::cell::RefCell<Option<emucap::live::link::RequestCancellation>> =
+        const { std::cell::RefCell::new(None) };
 }
 
+/// Run `f` (a `make_launch`) with the launch request's cancellation visible to the readiness wait.
+pub(crate) fn with_launch_cancellation<T>(
+    cancellation: emucap::live::link::RequestCancellation,
+    f: impl FnOnce() -> T,
+) -> T {
+    LAUNCH_CANCELLATION.with(|slot| *slot.borrow_mut() = Some(cancellation));
+    let result = f();
+    LAUNCH_CANCELLATION.with(|slot| *slot.borrow_mut() = None);
+    result
+}
+
+fn launch_cancelled() -> bool {
+    LAUNCH_CANCELLATION.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(emucap::live::link::RequestCancellation::is_cancelled)
+    })
+}
+
+/// Wait until the adapter says hello and reports a ready status. There is no host-time limit: a
+/// slow start (a GUI emulator on a cold display, a long shader or PPU compile before the producer
+/// connects) never turns into a failed launch. The wait ends when the adapter is ready, when a
+/// launch process exits, when the status is rejected, or when the launch request is cancelled.
 pub(super) fn wait_for_adapter_ready<F>(
     link: &mut (dyn EmulatorLink + Send),
-    timeout: std::time::Duration,
     mut check_processes: F,
     validate_status: impl Fn(&serde_json::Value) -> Result<bool, String>,
+    cancelled: impl Fn() -> bool,
 ) -> Result<serde_json::Value, String>
 where
     F: FnMut() -> Result<(), String>,
 {
-    let started = std::time::Instant::now();
     loop {
         check_processes()?;
         let last_error = match link.call("status", serde_json::json!({})) {
@@ -791,16 +807,12 @@ where
             Ok(status) => format!("status did not report connected=true: {status}"),
             Err(error) => error.to_string(),
         };
-        let elapsed = started.elapsed();
-        if elapsed >= timeout {
+        if cancelled() {
             return Err(format!(
-                "adapter hello/status was not ready within {} ms; last error: {last_error}",
-                timeout.as_millis()
+                "the launch request was cancelled before the adapter was ready; last error: {last_error}"
             ));
         }
-        std::thread::sleep(
-            std::time::Duration::from_millis(100).min(timeout.saturating_sub(elapsed)),
-        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 

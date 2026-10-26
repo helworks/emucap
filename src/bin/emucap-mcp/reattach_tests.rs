@@ -52,7 +52,7 @@ fn exact_generation_is_reported_only_after_live_identity_matches() {
         launch_id: "launch-returned".into(),
     };
 
-    let result = make_reattach(&mut link, &args);
+    let result = make_reattach(&mut link, &args, &|| false);
 
     assert_eq!(result["reattached"], true);
     assert_eq!(result["launch_id"], "launch-returned");
@@ -69,9 +69,41 @@ fn rejected_handoff_is_fail_closed_and_actionable() {
         launch_id: "launch-occupied".into(),
     };
 
-    let result = make_reattach(&mut link, &args);
+    let result = make_reattach(&mut link, &args, &|| false);
 
     assert_eq!(result["reattached"], false);
     assert_eq!(result["error_kind"], "busy");
     assert!(result["next_action"].as_str().is_some());
+}
+
+#[test]
+fn reattach_waits_until_the_request_is_cancelled() {
+    struct SilentLink(Capabilities);
+    impl EmulatorLink for SilentLink {
+        fn capabilities(&self) -> &Capabilities {
+            &self.0
+        }
+        fn call(&mut self, _: &str, _: serde_json::Value) -> Result<serde_json::Value, LinkError> {
+            Err(LinkError::NotConnected)
+        }
+        fn reattach_runtime(&mut self, launch_id: &str) -> Result<serde_json::Value, LinkError> {
+            Ok(serde_json::json!({"launch_id": launch_id, "connection": "pending"}))
+        }
+    }
+    let mut link = SilentLink(Capabilities::empty());
+    let args = ReattachArgs {
+        launch_id: "launch-silent".into(),
+    };
+    let polls = std::cell::Cell::new(0);
+    let result = make_reattach(&mut link, &args, &|| {
+        polls.set(polls.get() + 1);
+        polls.get() > 3
+    });
+    assert_eq!(result["reattached"], false);
+    assert!(result["reason"].as_str().unwrap().contains("cancelled"));
+    assert_eq!(
+        polls.get(),
+        4,
+        "the wait has no host-time limit, only cancellation ends it"
+    );
 }

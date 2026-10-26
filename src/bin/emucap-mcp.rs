@@ -259,17 +259,65 @@ impl Emucap {
     #[tool(
         description = "Launch with the resolved adapter, start its managed bridge if needed, wait for readiness, and return process identity and outcome."
     )]
-    async fn launch(&self, Parameters(a): Parameters<LaunchArgs>) -> CallToolResult {
-        let mut link = self.link();
-        boolean_outcome_result(make_launch(&mut *link, &a), "launched")
+    async fn launch(
+        &self,
+        Parameters(a): Parameters<LaunchArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        // The readiness wait has no host-time limit; cancelling the request is how a caller gives
+        // up on an adapter that never says hello.
+        let cancellation = emucap::live::link::RequestCancellation::default();
+        let worker_cancellation = cancellation.clone();
+        let link = self.link.clone();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            let mut link = link.lock().unwrap_or_else(|e| e.into_inner());
+            crate::launch::with_launch_cancellation(worker_cancellation, || {
+                make_launch(&mut *link, &a)
+            })
+        });
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                result = &mut worker => return match result {
+                    Ok(outcome) => boolean_outcome_result(outcome, "launched"),
+                    Err(error) => error_result("launch_worker", error),
+                },
+                _ = context.ct.cancelled(), if !cancelled => {
+                    cancellation.cancel();
+                    cancelled = true;
+                }
+            }
+        }
     }
 
     #[tool(
         description = "Reattach one exact managed generation after its former control lease has been returned."
     )]
-    async fn reattach(&self, Parameters(a): Parameters<ReattachArgs>) -> CallToolResult {
-        let mut link = self.link();
-        boolean_outcome_result(make_reattach(&mut *link, &a), "reattached")
+    async fn reattach(
+        &self,
+        Parameters(a): Parameters<ReattachArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let cancellation = emucap::live::link::RequestCancellation::default();
+        let worker_cancellation = cancellation.clone();
+        let link = self.link.clone();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            let mut link = link.lock().unwrap_or_else(|e| e.into_inner());
+            make_reattach(&mut *link, &a, &|| worker_cancellation.is_cancelled())
+        });
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                result = &mut worker => return match result {
+                    Ok(outcome) => boolean_outcome_result(outcome, "reattached"),
+                    Err(error) => error_result("reattach_worker", error),
+                },
+                _ = context.ct.cancelled(), if !cancelled => {
+                    cancellation.cancel();
+                    cancelled = true;
+                }
+            }
+        }
     }
 
     #[tool(description = "Terminate the exact managed launch generation after ownership checks.")]

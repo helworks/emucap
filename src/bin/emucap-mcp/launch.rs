@@ -57,7 +57,7 @@ mod xemu;
 
 pub(crate) use actions::apply_task_entry_transition;
 pub(crate) use plan::make_launch_plan;
-pub(crate) use run::{make_launch, occupied_graceful};
+pub(crate) use run::{make_launch, occupied_graceful, with_launch_cancellation};
 
 use controlled::*;
 use mednafen::*;

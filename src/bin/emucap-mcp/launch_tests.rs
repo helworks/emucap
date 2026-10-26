@@ -2548,18 +2548,38 @@ fn controlled_launch_fails_closed_and_terminates_a_running_entry() {
 }
 
 #[test]
-fn adapter_readiness_wait_is_bounded() {
+fn adapter_readiness_waits_without_a_host_limit_until_cancelled() {
     let mut link = NotConnectedPortLink::new();
-    let started = std::time::Instant::now();
+    let polls = std::cell::Cell::new(0);
     let error = wait_for_adapter_ready(
         &mut link,
-        std::time::Duration::from_millis(20),
         || Ok(()),
         |_| Ok(true),
+        || {
+            polls.set(polls.get() + 1);
+            polls.get() > 3
+        },
     )
     .unwrap_err();
-    assert!(error.contains("within 20 ms"), "{error}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(error.contains("cancelled"), "{error}");
+    assert_eq!(
+        polls.get(),
+        4,
+        "the wait polls until the request is cancelled"
+    );
+}
+
+#[test]
+fn adapter_readiness_ends_when_a_launch_process_exits() {
+    let mut link = NotConnectedPortLink::new();
+    let error = wait_for_adapter_ready(
+        &mut link,
+        || Err("launch process exited before adapter hello".into()),
+        |_| Ok(true),
+        || false,
+    )
+    .unwrap_err();
+    assert!(error.contains("exited"), "{error}");
 }
 
 #[test]
@@ -2570,30 +2590,34 @@ fn adapter_readiness_checks_pending_and_failed_native_output() {
     let observations = std::cell::Cell::new(0);
     let ready = wait_for_adapter_ready(
         &mut link,
-        std::time::Duration::from_secs(1),
         || Ok(()),
         |_| {
             observations.set(observations.get() + 1);
             Ok(observations.get() == 2)
         },
+        || false,
     )
     .unwrap();
     assert_eq!(ready["connected"], true);
     assert_eq!(observations.get(), 2);
+    let transitions = std::cell::Cell::new(0);
     let error = wait_for_adapter_ready(
         &mut link,
-        std::time::Duration::from_millis(20),
         || Ok(()),
         |_| Ok(false),
+        || {
+            transitions.set(transitions.get() + 1);
+            transitions.get() > 2
+        },
     )
     .unwrap_err();
-    assert!(error.contains("within 20 ms"), "{error}");
+    assert!(error.contains("transitioning"), "{error}");
     let before = link.calls;
     let error = wait_for_adapter_ready(
         &mut link,
-        std::time::Duration::from_secs(1),
         || Ok(()),
         |_| Err("start_failed".into()),
+        || false,
     )
     .unwrap_err();
     assert!(error.contains("start_failed") && error.contains("ready_status"));
@@ -2665,18 +2689,6 @@ fn dolphin_audio_failure_terminates_only_the_owned_launch_and_aborts_admission()
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     panic!("failed audio launch {pid} survived cleanup");
-}
-
-#[test]
-fn mesen_readiness_budget_covers_gui_cold_start_without_weakening_other_adapters() {
-    assert_eq!(
-        adapter_ready_timeout("mesen2"),
-        std::time::Duration::from_secs(30)
-    );
-    assert_eq!(
-        adapter_ready_timeout("mednafen"),
-        std::time::Duration::from_secs(15)
-    );
 }
 
 #[test]
