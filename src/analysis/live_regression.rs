@@ -358,7 +358,8 @@ fn run_repro_observe(
                         "invalid_payload: missing preflighted replay state".into(),
                     ));
                 };
-                link.call("load_state",
+                link.call(
+                    "load_state",
                     serde_json::json!({"path": mss.to_string_lossy()}),
                 )
                 .map(|_| ())
@@ -421,13 +422,7 @@ pub fn verify_determinism_core(
         Ok(prepared) => prepared,
         Err(verdict) => return determinism_preflight_failure(verdict, replays),
     };
-    verify_determinism_prepared_core(
-        link,
-        &prepared,
-        observe,
-        replays,
-        &unbound_content_identity,
-    )
+    verify_determinism_prepared_core(link, &prepared, observe, replays, &unbound_content_identity)
 }
 
 pub fn determinism_preflight_failure(verdict: regression::Verdict, replays: u32) -> DetResult {
@@ -561,8 +556,7 @@ fn check_rom_identity(
     expected: &str,
     resolve: &ContentIdentityResolver<'_>,
 ) -> RomCheck {
-    let Ok(info) = link.call("get_rom_info", serde_json::json!({}))
-    else {
+    let Ok(info) = link.call("get_rom_info", serde_json::json!({})) else {
         return RomCheck::Passed;
     };
     let identity = match resolve(&info) {
@@ -585,11 +579,7 @@ pub fn run_one_case(
         Ok(prepared) => prepared,
         Err(verdict) => return verdict,
     };
-    run_prepared_case(
-        link,
-        &prepared,
-        &unbound_content_identity,
-    )
+    run_prepared_case(link, &prepared, &unbound_content_identity)
 }
 
 pub fn run_prepared_case(
@@ -675,7 +665,8 @@ pub fn run_prepared_case(
                 let Some(mss) = prepared.replay_start_path.as_ref() else {
                     return regression::Verdict::Invalid("missing preflighted replay state".into());
                 };
-                link.call("load_state",
+                link.call(
+                    "load_state",
                     serde_json::json!({"path": mss.to_string_lossy()}),
                 )
                 .map(|_| ())
@@ -717,13 +708,12 @@ fn missing_methods(link: &dyn EmulatorLink, methods: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn load_state_replay_supported(
-    link: &mut dyn EmulatorLink,
-) -> Result<bool, String> {
+fn load_state_replay_supported(link: &mut dyn EmulatorLink) -> Result<bool, String> {
     if !has_method(link, "status") {
         return Ok(true);
     }
-    let status = link.call("status", serde_json::json!({}))
+    let status = link
+        .call("status", serde_json::json!({}))
         .map_err(|e| e.to_string())?;
     let Some(state_restore) = status.get("state_restore") else {
         return Ok(true);
@@ -754,7 +744,8 @@ fn validate_movie_axes(
     if movie.frames.iter().all(|f| f.axes.is_empty()) {
         return Ok(());
     }
-    let status = link.call("status", serde_json::json!({}))
+    let status = link
+        .call("status", serde_json::json!({}))
         .map_err(|e| e.to_string())?;
     for frame in &movie.frames {
         crate::live::controller_input::validate_controller_axes(&status, 0, &frame.axes)?;
@@ -825,12 +816,12 @@ fn replay_movie_body<T>(
     if let Some(a) = anchor {
         // arming 전에 직전 활동(예: 회귀 루프의 이전 케이스·verify_determinism 반복)이 남긴 stale BP·
         // 이벤트를 비운다 — 실패를 무시하면 옛 이벤트를 현재 anchor로 오인할 수 있으므로 fail-loud다.
-        link.call("clear_all_breakpoints",
-            serde_json::json!({}),
-        )
-        .map_err(to_e)?;
-        link.call("poll_events", serde_json::json!({})).map_err(to_e)?;
-        link.call("set_breakpoint",
+        link.call("clear_all_breakpoints", serde_json::json!({}))
+            .map_err(to_e)?;
+        link.call("poll_events", serde_json::json!({}))
+            .map_err(to_e)?;
+        link.call(
+            "set_breakpoint",
             serde_json::json!({
                 "kind": "exec", "memory_type": a.memory_type,
                 "start": a.address, "end": a.address, "pause_on_hit": true
@@ -846,10 +837,8 @@ fn replay_movie_body<T>(
     for mf in &movie.frames {
         while next < mf.frame {
             // 사이 프레임은 입력 없이 진행
-            link.call("set_input",
-                serde_json::json!({"buttons": empty}),
-            )
-            .map_err(to_e)?;
+            link.call("set_input", serde_json::json!({"buttons": empty}))
+                .map_err(to_e)?;
             link.call("step", serde_json::json!({"frames": 1}))
                 .map_err(to_e)?;
             next += 1;
@@ -903,7 +892,8 @@ fn poll_anchor_observe<T>(
     link: &mut dyn EmulatorLink,
     observe: &mut dyn FnMut(&mut dyn EmulatorLink) -> Result<T, String>,
 ) -> Result<Option<T>, String> {
-    let ev = link.call("poll_events", serde_json::json!({}))
+    let ev = link
+        .call("poll_events", serde_json::json!({}))
         .map_err(|e| e.to_string())?;
     if ev
         .get("events")
@@ -927,16 +917,15 @@ fn replay_movie_and_read(
     replay_movie_observe(link, movie, anchor, &mut obs)
 }
 
-fn read_target(
-    link: &mut dyn EmulatorLink,
-    p: &Predicate,
-) -> Result<Vec<u8>, String> {
-    let r = link.call("read_memory",
-        serde_json::json!({
-            "memory_type": p.memory_type, "address": p.address, "length": p.length
-        }),
-    )
-    .map_err(|e| e.to_string())?;
+fn read_target(link: &mut dyn EmulatorLink, p: &Predicate) -> Result<Vec<u8>, String> {
+    let r = link
+        .call(
+            "read_memory",
+            serde_json::json!({
+                "memory_type": p.memory_type, "address": p.address, "length": p.length
+            }),
+        )
+        .map_err(|e| e.to_string())?;
     let hex = r
         .get("hex")
         .and_then(|h| h.as_str())

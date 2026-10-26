@@ -235,13 +235,7 @@ fn verify_with(
     resolve: &ContentIdentityResolver<'_>,
 ) -> DetResult {
     let prepared = prepare_case(dir, case).unwrap();
-    verify_determinism_prepared_core(
-        link,
-        &prepared,
-        &memory_observe(),
-        2,
-        resolve,
-    )
+    verify_determinism_prepared_core(link, &prepared, &memory_observe(), 2, resolve)
 }
 
 #[test]
@@ -1286,8 +1280,14 @@ fn input_replay_verdict_does_not_depend_on_host_time() {
         !matches!(fast_verdict, regression::Verdict::ReproError(_)),
         "the fast replay must complete: {fast_verdict:?}"
     );
-    assert_eq!(slow_verdict, fast_verdict, "host time must not change the verdict");
-    assert_eq!(slow.calls, fast.calls, "a slow backend must see the same call sequence");
+    assert_eq!(
+        slow_verdict, fast_verdict,
+        "host time must not change the verdict"
+    );
+    assert_eq!(
+        slow.calls, fast.calls,
+        "a slow backend must see the same call sequence"
+    );
 }
 
 #[test]
