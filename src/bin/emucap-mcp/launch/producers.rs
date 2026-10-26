@@ -65,7 +65,8 @@ pub(super) fn build_required(adapter: &ProducerAdapter) -> serde_json::Value {
 /// Machine files a producer needs from the operator, as environment for the host.
 fn machine_env(adapter: &ProducerAdapter) -> Vec<(String, String)> {
     let mut env = Vec::new();
-    for key in ["EMUCAP_FIRMWARE_DIR"] {
+    // EMUCAP_DET_TRACE switches on the determinism trace of producers that have one (Cemu).
+    for key in ["EMUCAP_FIRMWARE_DIR", "EMUCAP_DET_TRACE"] {
         if let Some(value) = std::env::var_os(key) {
             env.push((key.to_string(), value.to_string_lossy().into_owned()));
         }
