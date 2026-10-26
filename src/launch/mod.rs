@@ -461,10 +461,64 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// Whether `pid` has exited but is not yet reaped by its parent. Such a process no longer runs and
+/// holds no resources besides its PID entry; a stop treats it as exited. Linux only; elsewhere
+/// false (callers then rely on the reaper or on the start-identity check).
+pub(crate) fn process_is_zombie(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // The state field follows the parenthesised command name, which may contain spaces.
+        stat.rfind(')')
+            .and_then(|end| stat[end + 1..].split_whitespace().next())
+            .is_some_and(|state| state == "Z" || state == "X")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: the kernel just returned this descriptor and nothing else owns it.
+    Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+}
+
+/// Block until the pidfd's process has exited. A pidfd becomes readable when its process
+/// terminates, whether or not it is our child.
+#[cfg(target_os = "linux")]
+fn wait_pidfd_exit(fd: &std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd;
+    loop {
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, no timeout.
+        let ready = unsafe { libc::poll(&mut poll, 1, -1) };
+        if ready < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminationMethod {
     AlreadyExited,
+    /// Kept so termination records written by earlier builds still parse; no longer produced.
     Term,
     Kill,
     Taskkill,
@@ -503,45 +557,37 @@ where
         if !target_is_alive() {
             return Ok(TerminationMethod::AlreadyExited);
         }
-        // SIGTERM 먼저, 안 죽으면 SIGKILL. desmume-cli는 SIGTERM을 무시하므로
-        // (adapters/desmume-nds/README.md) SIGTERM만 보내는 종료 처리는 실패한 launch에서 프로세스를
-        // orphan으로 남긴다. 종료를 잠깐 폴링한 뒤 살아있으면 SIGKILL로 강제한다(shell launcher의 kill_ours와
-        // 동일 규약). Windows는 taskkill /F가 이미 강제 종료.
-        if unsafe { libc::kill(p, libc::SIGTERM) } != 0 {
+        // Termination is deterministic: SIGKILL right away, then wait until the process is gone.
+        // A SIGTERM grace period would let host timing decide whether the emulator ran its own
+        // shutdown path (flushing memory cards, config, logs) before the kill, and a bounded wait
+        // after SIGKILL reported a process that was still tearing down (RPCS3 unmapping its guest
+        // address space) as a failed stop.
+        //
+        // On Linux a pidfd pins the process before the signal: after it is opened, the identity is
+        // rechecked so the signal and the wait can only target the caller-owned process even if
+        // the PID is reused.
+        #[cfg(target_os = "linux")]
+        let pidfd = open_pidfd(p);
+        if !target_is_alive() {
+            return Ok(TerminationMethod::AlreadyExited);
+        }
+        if unsafe { libc::kill(p, libc::SIGKILL) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(TerminationMethod::AlreadyExited);
             }
             return Err(error);
         }
-        for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            if !target_is_alive() {
-                return Ok(TerminationMethod::Term);
-            }
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = pidfd.as_ref() {
+            wait_pidfd_exit(fd);
         }
-        // The PID may have been reused after SIGTERM. Revalidate the recorded identity immediately
-        // before escalation so SIGKILL can never target the replacement process.
-        if !target_is_alive() {
-            return Ok(TerminationMethod::Term);
+        // SIGKILL cannot be caught or ignored, so this ends once the kernel has torn the process
+        // down: it is reaped (by the spawn reaper thread) or is a zombie of another parent.
+        while target_is_alive() && !process_is_zombie(pid) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if unsafe { libc::kill(p, libc::SIGKILL) } != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(TerminationMethod::Term);
-            }
-            return Err(error);
-        }
-        for _ in 0..20 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            if !target_is_alive() {
-                return Ok(TerminationMethod::Kill);
-            }
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("pid {pid} remained alive after SIGKILL"),
-        ))
+        Ok(TerminationMethod::Kill)
     }
     #[cfg(windows)]
     {

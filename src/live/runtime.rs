@@ -741,7 +741,7 @@ pub fn capture_process(pid: u32) -> ProcessIdentity {
 }
 
 pub fn process_state(process: &ProcessIdentity) -> ProcessState {
-    if !crate::launch::process_alive(process.pid) {
+    if !crate::launch::process_alive(process.pid) || crate::launch::process_is_zombie(process.pid) {
         return ProcessState::Exited;
     }
     let Some(expected) = process.start_identity.as_deref() else {
