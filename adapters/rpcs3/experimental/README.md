@@ -141,7 +141,7 @@ The 230-input/121-object provenance is
 directory. These two field projections do not complete the kernel domain or
 enable canonical Root admission, global writer coverage or public state support.
 
-The private input sources are a separate, unwired experiment. Their owned Pad
+The private input sources have an opt-in `--private-input` bootstrap. Their owned Pad
 projection preserves metadata, seven actual pad backings, data/history, controls,
 Move/gyro fields and configuration-related state without normalization. It
 passes 210 portable projection checks; its capture entry still rejects because
@@ -153,10 +153,32 @@ real Native Pad/Move constructors, the actual factory and the byte-exact Native
 get-data body: the earlier source returns zero axes; the corrected source passes
 106 checks with neutral axes of 128. Birth/writer checks pass 39 cases. The worker
 returns through the real named-thread entry rather than draining opaque tasks.
-These tests do not execute emulator bootstrap, the real pad-thread creation or
-sys_io services. No active builder selects this profile yet; input admission and
-complete writer coverage remain unavailable. The frozen source/evidence hashes
-are in `rpcs3-private-input-frozen.json` in the workspace evidence directory.
+Those factory tests do not execute emulator bootstrap or sys_io services. The
+subsequent Native bootstrap applies generation-owned configuration before the
+final Load backup and static seal, binds the actual creator before publication,
+and joins the finished worker before processing Qt events. Disabled gyro events
+retain their original no-op return; enabled writer entry points still reject
+before their first effects.
+
+The frozen launch policy supplies `RPCS3-EMUCAP` and a fixed nonzero 16-byte PSID
+before Native configuration loading. These Guest-visible fields were previously
+random across launches; they are not removed from the comparison. The actual
+Native nickname and open-PSID getters return the configured values. Two fresh
+menu runs using binary SHA256
+`5ecc316b03b7a840ca32bf16122989c93ae49574de7a60b9289f0240bdf69016`
+agree on complete Native config/input bytes, all five birth receipts, every
+returned state field at nine checkpoints and 48 physical PNGs, with six taps and
+normal stops in both runs. Image file paths are validated separately as host
+metadata. RAM/CPU observations remain 64-bit FNV observations, not raw complete
+state witnesses.
+
+Provenance preserves eight source inputs, 876 generated headers, 131 object
+metadata records and the executable. Source/test hashes and evidence are in
+`rpcs3-private-input-final-handoff.json`; independent comparisons are
+`rpcs3-private-input-identity-parent-{menu,birth}-comparison.json` in the workspace
+evidence directory. Input admission, complete writer coverage, the sys_io
+continuation/Guest-delay ledger, retained MCP transaction and full kernel/device
+replay witnesses remain unavailable. Public state support stays disabled.
 
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
