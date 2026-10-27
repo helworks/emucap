@@ -5,6 +5,13 @@
 #include <cstdint>
 #include <stdexcept>
 namespace emucap_vita {
+// Vita3K's allocation validator accepts its allocated PROT_NONE guard and takes a
+// 32-bit exclusive end. Reject both the guard and end-address wrap before calling it.
+template<class Validator>
+bool valid_ram_range(uint64_t address,uint64_t size,uint64_t null_guard,Validator allocated) {
+    return size && address>=null_guard && address<=UINT32_MAX &&
+        size<=UINT32_MAX-address && allocated(uint32_t(address),uint32_t(address+size));
+}
 // Vita3K reserves the host's entire first page as allocated PROT_NONE. The allocation table
 // uses 4-KiB guest pages, even when the host has larger pages. Hash only accessible guest RAM.
 template<class Allocation,class Visitor>

@@ -10,6 +10,14 @@
 #include <stdexcept>
 #include <type_traits>
 namespace emucap_vita {
+// Destruction may invalidate the callback owner's fields (the patcher frees itself).
+// Keep a value copy alive until the guest free callback has consumed its arguments.
+template<class T,class Params,class Release>
+void destroy_opaque(T* object,const Params& params,Release release) {
+    const Params saved=params;
+    object->~T();
+    release(saved);
+}
 // Native implementation details of Vita opaque handles do not belong in guest RAM. Storage
 // is separate; the guest's real address remains the lookup key, not a hash-normalized pointer.
 template<class T> class OpaqueStore {
