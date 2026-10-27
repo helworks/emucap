@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "stdafx.h"
+#include "native_replay.h"
+#include "native_scheduler.h"
+#include "emucap_producer.h"
+#include "Emu/Memory/vm.h"
+#include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <cerrno>
+#include <charconv>
+#include <cstdlib>
+#include <limits>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace emucap_rpcs3::native_replay {
+namespace {
+using namespace emucap_rpcs3_replay;
+ReplaySession journal;
+std::function<uint64_t()> frame_now;
+Capture capture;
+Held held;
+Validated validated;
+struct Key { uint64_t frame; Position position; };
+std::vector<Key> boundaries;
+size_t next_boundary = 0;
+enum class Result { live, pending, restored, failed, cancelled };
+std::atomic<bool> replay_active{false};
+std::mutex publication;
+std::condition_variable completion;
+Result result = Result::live;
+std::string failure;
+
+bool same(const Key& a, const Key& b) {
+  return a.frame == b.frame && a.position.tick == b.position.tick &&
+         a.position.actor == b.position.actor && a.position.sequence == b.position.sequence;
+}
+bool before(const Key& now, const Key& target) {
+  // Overshoots in any monotonic component must reach ReplaySession's strict
+  // mismatch check even if a different component is still behind.
+  if (now.frame > target.frame || now.position.tick > target.position.tick ||
+      now.position.sequence > target.position.sequence) return false;
+  return now.frame < target.frame || now.position.tick < target.position.tick ||
+         now.position.sequence < target.position.sequence;
+}
+void publish(Result state, std::string error = {}) {
+  std::lock_guard<std::mutex> lock(publication);
+  if (result == Result::cancelled) return;
+  result = state; failure = std::move(error);
+  replay_active.store(state == Result::pending, std::memory_order_release);
+  completion.notify_all();
+}
+bool apply(const native_boundary::Frozen& boundary, const Event& event, std::string& error) {
+  if (!boundary.valid()) { error = "RPC replay event lost its frozen generation"; return false; }
+  if (event.kind == 0) {
+    if (!held) { error = "RPC replay input callback unavailable"; return false; }
+    held(event.address); return true;
+  }
+  const auto size = event.data.size();
+  if (event.kind != 1 || event.region > 1 || !size || event.address >= (uint64_t{1} << 32) ||
+      size > (uint64_t{1} << 32) - event.address ||
+      (event.region == 1 && event.address + size > 0x10000000) ||
+      !vm::check_addr(static_cast<u32>(event.address), vm::page_writable, static_cast<u32>(size))) {
+    error = "RPC replay RAM event is outside its live writable mapping"; return false;
+  }
+  std::memcpy(vm::g_base_addr + event.address, event.data.data(), size);
+  return true;
+}
+bool evaluate(native_boundary::Frozen& boundary, std::string& error) {
+  if (!boundary.valid() || !frame_now || !capture) {
+    error = "RPC replay checkpoint has no complete frozen observer contract";
+    publish(Result::failed, error); return false;
+  }
+  const Key now{frame_now(), boundary.position};
+  const auto outcome = journal.checkpoint(now.frame, now.position,
+    [&](const Event& event, std::string& e) { return apply(boundary, event, e); },
+    [&](ObservedWitness& observed, std::string& e) { return capture(boundary, observed, e); }, error);
+  if (outcome == ReplaySession::Checkpoint::failed) {
+    native_boundary::retain(boundary);
+    publish(Result::failed, error); return false;
+  }
+  if (outcome == ReplaySession::Checkpoint::restored) {
+    // No marker can escape before all four present/equal witness domains and
+    // the observable held input have been accepted by the producer callback.
+    if (held) held(journal.held_mask());
+    if (!validated || !validated(journal.held_mask())) {
+      error = "RPC producer rejected validated replay handoff";
+      native_boundary::retain(boundary);
+      publish(Result::failed, error); return false;
+    }
+    native_boundary::retain(boundary);
+    publish(Result::restored); return true;
+  }
+  while (next_boundary < boundaries.size() && same(boundaries[next_boundary], now)) ++next_boundary;
+  return true;
+}
+}
+void configure(std::function<uint64_t()> frame, Capture observer, Held input, Validated notify) {
+  frame_now = std::move(frame); capture = std::move(observer);
+  held = std::move(input); validated = std::move(notify);
+}
+bool begin(const std::vector<uint8_t>& bytes, uint64_t outer_frame, std::string& error) {
+  {
+    std::lock_guard<std::mutex> lock(publication);
+    if (result == Result::cancelled || result == Result::failed || result == Result::pending) {
+      error = "RPC native replay session is unavailable for begin"; return false;
+    }
+  }
+  if (!frame_now || !capture || !held || !validated) {
+    error = "RPC native replay callbacks have not been configured"; return false;
+  }
+  Snapshot decoded;
+  if (!decode(bytes, decoded, error) || decoded.frame != outer_frame) {
+    if (error.empty()) error = "RPC replay outer frame mismatch";
+    return false;
+  }
+  if (!journal.begin(bytes, outer_frame, error)) return false;
+  boundaries.clear(); next_boundary = 0;
+  for (const auto& event : decoded.events) {
+    Key key{event.frame, event.position};
+    if (boundaries.empty() || !same(boundaries.back(), key)) boundaries.push_back(key);
+  }
+  const Key target{decoded.frame, decoded.position};
+  if (boundaries.empty() || !same(boundaries.back(), target)) boundaries.push_back(target);
+  publish(Result::pending);
+  return true;
+}
+bool record(Event event, std::string& error) {
+  std::lock_guard<std::mutex> lock(publication);
+  if (result == Result::failed || result == Result::cancelled) { error = failure.empty() ? "RPC replay cancelled" : failure; return false; }
+  return journal.record(std::move(event), error);
+}
+bool save(uint64_t frame, Position position, const ObservedWitness& observed,
+          std::vector<uint8_t>& bytes, std::string& error) {
+  std::lock_guard<std::mutex> lock(publication);
+  if (result == Result::failed || result == Result::cancelled) { error = failure.empty() ? "RPC replay cancelled" : failure; return false; }
+  return journal.save(frame, position, observed, bytes, error);
+}
+const std::vector<Event>& events() { return journal.events(); }
+bool active() { return replay_active.load(std::memory_order_acquire); }
+static bool checkpoint_impl(ppu_thread& ppu, bool blocked) {
+  if (!active()) return true;
+  const auto p = native_scheduler::checkpoint();
+  const Key now{frame_now(), {p.tick, p.actor, p.sequence}};
+  if (next_boundary < boundaries.size() && before(now, boundaries[next_boundary])) return true;
+  std::string error;
+  return (blocked ? native_boundary::visit_wait : native_boundary::visit)(ppu, [](native_boundary::Frozen& boundary, std::string& e) {
+    return evaluate(boundary, e);
+  }, error);
+}
+bool checkpoint(ppu_thread& ppu) { return checkpoint_impl(ppu, false); }
+bool checkpoint_wait(ppu_thread& ppu) { return checkpoint_impl(ppu, true); }
+bool initial_checkpoint(native_boundary::Frozen& boundary, std::string& error) {
+  if (!active()) return true;
+  const Key now{frame_now(), boundary.position};
+  if (next_boundary < boundaries.size() && before(now, boundaries[next_boundary])) return true;
+  return evaluate(boundary, error);
+}
+bool wait_until_target(std::string& error) {
+  std::unique_lock<std::mutex> lock(publication);
+  completion.wait(lock, [] { return result != Result::pending; });
+  error = failure;
+  if (result == Result::cancelled && error.empty()) error = "RPC replay cancelled";
+  return result == Result::restored;
+}
+bool restart(const std::vector<uint8_t>& bytes, uint64_t outer_frame,
+             const std::string& content, std::string& error) {
+  Snapshot snapshot;
+  if (!decode(bytes, snapshot, error)) return false;
+  if (snapshot.frame != outer_frame) { error = "RPC restart outer frame mismatch"; return false; }
+#ifdef _WIN32
+  error = "RPC restart replay requires POSIX exec"; return false;
+#else
+  const char* wrapper = std::getenv("EMUCAP_RPCS3_WRAPPER");
+  const char* base = std::getenv("EMUCAP_RPCS3_BASE_HOME");
+  if (!native_scheduler::enabled() || !wrapper || !*wrapper || !base || !*base) {
+    error = "RPC restart wrapper/base/development scheduler configuration unavailable"; return false;
+  }
+  uint64_t generation = 0;
+  if (const char* text = std::getenv("EMUCAP_RPCS3_RESTARTS")) {
+    const auto end = text + std::strlen(text);
+    const auto parsed = std::from_chars(text, end, generation);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) { error = "invalid RPC restart generation"; return false; }
+  }
+  std::string home;
+  for (;;) {
+    if (generation == std::numeric_limits<uint64_t>::max()) { error = "RPC restart generation overflow"; return false; }
+    home = std::string(base) + "/restart-" + std::to_string(++generation);
+    if (::mkdir(home.c_str(), 0700) == 0) break;
+    if (errno != EEXIST) { error = "RPC restart mkdir: " + std::string(std::strerror(errno)); return false; }
+  }
+  const std::string path = home + ".replay";
+  if (!emucap_producer::write_file_atomic(path, bytes, error)) return false;
+  const std::vector<std::pair<std::string, std::string>> updates{
+    {"EMUCAP_RPCS3_REPLAY", path}, {"EMUCAP_RPCS3_RESTARTS", std::to_string(generation)},
+    {"EMUCAP_GENERATION_HOME", home}};
+  std::vector<std::optional<std::string>> old;
+  for (const auto& update : updates) {
+    const char* value = std::getenv(update.first.c_str());
+    old.push_back(value ? std::optional<std::string>(value) : std::nullopt);
+  }
+  auto rollback = [&] {
+    for (size_t i = 0; i < updates.size(); ++i) {
+      if (old[i]) ::setenv(updates[i].first.c_str(), old[i]->c_str(), 1);
+      else ::unsetenv(updates[i].first.c_str());
+    }
+  };
+  // Copy before setenv: POSIX permits environment updates to invalidate pointers.
+  const std::string executable(wrapper);
+  for (const auto& update : updates) {
+    if (::setenv(update.first.c_str(), update.second.c_str(), 1) != 0) {
+      error = "RPC restart setenv: " + std::string(std::strerror(errno)); rollback(); return false;
+    }
+  }
+  std::fflush(stderr);
+  ::execl(executable.c_str(), executable.c_str(), "--rom", content.c_str(), static_cast<char*>(nullptr));
+  error = "RPC restart exec: " + std::string(std::strerror(errno));
+  rollback();
+  return false;
+#endif
+}
+void cancel() {
+  std::lock_guard<std::mutex> lock(publication);
+  result = Result::cancelled; failure = "RPC replay cancelled";
+  replay_active.store(false, std::memory_order_release); completion.notify_all();
+}
+}

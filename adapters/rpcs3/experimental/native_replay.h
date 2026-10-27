@@ -1,0 +1,30 @@
+// Private native integration; public state support stays disabled until all
+// witness domains have complete observational coverage on the selected profile.
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include "native_boundary.h"
+#include "../host/emucap_rpcs3_replay_session.h"
+#include <functional>
+namespace emucap_rpcs3::native_replay {
+using Capture = std::function<bool(const native_boundary::Frozen&, emucap_rpcs3_replay::ObservedWitness&, std::string&)>;
+using Held = std::function<void(uint64_t)>;
+using Validated = std::function<bool(uint64_t)>;
+// Install before starting the producer/CPU threads. held applies raw input;
+// validated restores Producer's observable input, then marks validated handoff.
+void configure(std::function<uint64_t()> frame, Capture, Held, Validated);
+bool begin(const std::vector<uint8_t>&, uint64_t outer_frame, std::string&);
+bool record(emucap_rpcs3_replay::Event, std::string&);
+bool save(uint64_t frame, emucap_rpcs3_replay::Position,
+          const emucap_rpcs3_replay::ObservedWitness&, std::vector<uint8_t>&, std::string&);
+const std::vector<emucap_rpcs3_replay::Event>& events();
+bool active();
+// CPU owner, outside host/native locks, before its next guest mutation.
+bool checkpoint(ppu_thread&);
+bool checkpoint_wait(ppu_thread&);
+// Service-owned initial Ready hold, before Run/any guest instruction.
+bool initial_checkpoint(native_boundary::Frozen&, std::string&);
+bool wait_until_target(std::string&);
+bool restart(const std::vector<uint8_t>&, uint64_t outer_frame,
+             const std::string& content, std::string& error);
+void cancel();
+}
