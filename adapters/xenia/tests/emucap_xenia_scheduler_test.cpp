@@ -160,7 +160,7 @@ int main() {
   // Sleep only blocks the caller. Timer wins at a virtual deadline, no wall timer.
   Scheduler t(2); t.Register(1,0,8,true); t.Register(2,0,8,true);
   t.CreateObject(20,Scheduler::ObjectKind::ManualEvent,0,1);
-  t.Schedule(5,0,[&]{t.Set(20,1);});
+  t.Schedule(5,0,[&]{t.Set(20,1);},{1,t.LogicalObjectId(20)});
   std::vector<int> phases;
   std::thread f([&]{t.Enter(2);phases.push_back(2);t.Exit(2);});
   std::thread g([&]{t.Enter(1);phases.push_back(1);assert(t.Wait({20},false,10,false)==0);assert(t.Now()==5);phases.push_back(3);t.Exit(1);});
@@ -171,7 +171,7 @@ int main() {
   assert(q.Wait({30,31},true,0,false)==Scheduler::Timeout);
   assert(q.Value(30)==1);q.Set(31,1);
   assert(q.Wait({30,31},true,0,false)==0);assert(q.Value(30)==0);
-  q.Schedule(7,0,[&]{q.Alert(1);});
+  q.Schedule(7,0,[&]{q.Alert(1);},{2,1});
   assert(q.Wait({31},false,10,true)==Scheduler::UserApc);assert(q.Now()==7);
   q.ClearAlert(1);assert(q.Wait({31},false,3,false)==Scheduler::Timeout);assert(q.Now()==10);
   q.Exit(1);

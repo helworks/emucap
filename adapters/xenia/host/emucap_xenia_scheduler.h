@@ -83,7 +83,13 @@ class Scheduler {
   // addresses, current TLS, condition variables or completion arrival readiness.
   std::vector<uint64_t> SemanticWords() const {
     std::lock_guard<std::mutex> l(mu_);
-    std::vector<uint64_t> out={0x58454e5343480001ull,quantum_,now_,sequence_,
+    for(const auto& [key,e]:events_){(void)key;
+      if(e.semantic.empty())throw std::logic_error("unmodeled pending scheduler event payload");
+    }
+    for(const auto& [id,p]:publications_){(void)id;
+      if(p.semantic.empty())throw std::logic_error("unmodeled pending native publication request");
+    }
+    std::vector<uint64_t> out={0x58454e5343480002ull,quantum_,now_,sequence_,
       publication_sequence_,object_sequence_,owner_,cpu_cursor_,
       random_state_,random_word_,random_remaining_,random_bytes_,actors_.size()};
     auto word=[&](uint64_t v){out.push_back(v);};
@@ -105,9 +111,14 @@ class Scheduler {
       word(o.owner);word(o.recursion);word(o.abandoned);
     }
     word(events_.size());
-    for(const auto& [key,e]:events_){word(key.first);word(key.second);word(e.id);word(e.period);}
+    for(const auto& [key,e]:events_){
+      word(key.first);word(key.second);word(e.id);word(e.period);
+      word(e.semantic.size());for(auto value:e.semantic)word(value);
+    }
     word(publications_.size());
-    for(const auto& [id,p]:publications_){word(id);word(p.due);}
+    for(const auto& [id,p]:publications_){
+      word(id);word(p.due);word(p.semantic.size());for(auto value:p.semantic)word(value);
+    }
     return out;
   }
 
@@ -167,6 +178,9 @@ class Scheduler {
     objects_[key]=Object{kind,count,maximum,owner,1,false,++object_sequence_};
   }
   bool HasObject(uint64_t key) const {std::lock_guard<std::mutex> l(mu_);return objects_.count(key)!=0;}
+  uint64_t LogicalObjectId(uint64_t key) const {
+    std::lock_guard<std::mutex> l(mu_);return objects_.at(key).logical;
+  }
   int64_t Value(uint64_t key) const {std::lock_guard<std::mutex> l(mu_);return objects_.at(key).count;}
   int64_t Set(uint64_t key,int64_t count) {
     std::lock_guard<std::mutex> l(mu_);auto& o=objects_.at(key);auto old=o.count;
@@ -217,9 +231,12 @@ class Scheduler {
     });
   }
   void ClearAlert(uint32_t id) {std::lock_guard<std::mutex> l(mu_);actors_.at(id).alert=false;}
-  uint64_t Schedule(uint64_t due,uint64_t period,std::function<void()> callback) {
+  // Ordered guest values describe the callback's future effect. Native pointer
+  // captures are excluded. Empty descriptors cannot certify a full state.
+  uint64_t Schedule(uint64_t due,uint64_t period,std::function<void()> callback,
+                    std::vector<uint64_t> semantic) {
     std::lock_guard<std::mutex> l(mu_);uint64_t id=++sequence_;
-    events_.emplace(std::make_pair(due,id),Event{id,period,std::move(callback)});
+    events_.emplace(std::make_pair(due,id),Event{id,period,std::move(callback),std::move(semantic)});
     cv_.notify_all();return id;
   }
   void Cancel(uint64_t id) {
@@ -230,14 +247,14 @@ class Scheduler {
   }
   // A publication is committed at a guest boundary, ordered by a sequence allocated
   // when the request is submitted, never by native worker completion order.
-  uint64_t ReservePublication(uint64_t due=Forever) {
+  uint64_t ReservePublication(uint64_t due=Forever,std::vector<uint64_t> semantic={}) {
     std::lock_guard<std::mutex> l(mu_);
     // Default admission is the next guest instruction boundary. Callers with
     // modeled device latency supply an absolute virtual due time at submission.
     if(due==Forever)due=now_+1;
     if(due<now_)throw std::logic_error("publication reserved in the past");
     uint64_t id=++publication_sequence_;
-    publications_.emplace(id,Publication{due,{}});return id;
+    publications_.emplace(id,Publication{due,{},std::move(semantic)});return id;
   }
   void Publish(uint64_t id,std::function<void()> completion) {
     std::lock_guard<std::mutex> l(mu_);
@@ -253,8 +270,8 @@ class Scheduler {
   struct Actor {unsigned cpu=0;int priority=8;bool ready=true,suspended=false,exited=false,alert=false;
     uint64_t ticket=0,remaining=256;unsigned depth=0;Request* wait=nullptr;};
   struct Object {ObjectKind kind;int64_t count,maximum;uint32_t owner;unsigned recursion;bool abandoned;uint64_t logical;};
-  struct Publication {uint64_t due;std::function<void()> completion;};
-  struct Event {uint64_t id,period;std::function<void()> callback;};
+  struct Publication {uint64_t due;std::function<void()> completion;std::vector<uint64_t> semantic;};
+  struct Event {uint64_t id,period;std::function<void()> callback;std::vector<uint64_t> semantic;};
   bool Available(const Object& o,uint32_t id) const {return o.count>0 || (o.kind==ObjectKind::Mutant && o.owner==id);}
   bool Take(Request& r,uint32_t id) {
     if(r.alertable && actors_.at(id).alert){r.result=UserApc;return true;}

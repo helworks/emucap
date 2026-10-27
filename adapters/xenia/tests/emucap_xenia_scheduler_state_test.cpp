@@ -37,11 +37,11 @@ int main() {
   assert(a.SemanticWords()!=b.SemanticWords());
   b.Yield();assert(a.SemanticWords()==b.SemanticWords());
   a.Leave(1);b.Leave(1);
-  auto event_a=a.Schedule(7,2,[]{}),event_b=b.Schedule(7,2,[]{});
+  auto event_a=a.Schedule(7,2,[]{},{1}),event_b=b.Schedule(7,2,[]{},{1});
   assert(event_a==event_b);assert(a.SemanticWords()==b.SemanticWords());
   a.Cancel(event_a);assert(a.SemanticWords()!=b.SemanticWords());
   b.Cancel(event_b);assert(a.SemanticWords()==b.SemanticWords());
-  auto id=a.ReservePublication(10);b.ReservePublication(10);
+  auto id=a.ReservePublication(10,{2});b.ReservePublication(10,{2});
   auto waiting=a.SemanticWords();assert(waiting==b.SemanticWords());
   // Host completion readiness is excluded; due/reservation semantics are not.
   a.Publish(id,[]{});assert(a.SemanticWords()==waiting);
