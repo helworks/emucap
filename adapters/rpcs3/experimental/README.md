@@ -97,6 +97,31 @@ callback closure are not yet certified. Complete hook coverage, global payload
 writer exclusion and canonical Root admission remain false. These lifecycle
 results do not provide the missing kernel/device replay witnesses.
 
+The next native integration recognizes the two colliding `logged_t` entries by
+their exact native descriptor and destructor, under the same local FXO reader
+and IDM lock as the inventory. Receipts bind the actual generation and capture
+serial; changed provenance, including a mode downgrade inside a verifier,
+rejects before publication. The whole loader and shared-memory initialization
+bodies additionally retain the versioned operation frame across callbacks and
+local destruction. That frame is present in the linked native executable.
+Two fresh Null SET_REFERENCE runs agree on all four complete checkpoint objects
+with binary SHA256
+`fd0967c6cb793c16713a67e11571f2dea49f7ccc170b39ea59a04b6a3afce170`.
+All eight trace errors are empty; each Root diagnostic retains 196 entries and
+14 individual typed receipts, including the two distinct diagnostic identities.
+The 216-input/118-object manifest is
+`rpcs3-root-identity-native-source-1/manifest.json` and the run receipt is
+`rpcs3-root-identity-real2-receipt.json` in the workspace evidence directory.
+
+The new binary has a different Guest HLE layout from the earlier lifecycle
+binary: linking the defining `cellNetCtl` object moves its 27 registrations
+before GCM, shifting affected function addresses by `27 * 8` bytes. Complete
+checkpoint objects and RAM/CPU observations differ across those builds; no
+fields are masked or removed. The observed registration/import mechanism
+explains the address shift, without proving bytewise equivalence of all RAM or
+general functional equivalence. Canonical Root admission, complete writer
+coverage, kernel/device witnesses and public state support remain unavailable.
+
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
 actual delegated lease. VBlank preflight retains context, IDM and queue locks
