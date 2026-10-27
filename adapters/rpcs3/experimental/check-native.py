@@ -24,7 +24,9 @@ cache.mkdir(parents=True, exist_ok=True)
 header_hashes = {}
 static_profile = '--static-profile' in sys.argv
 own_fields = '--own-fields' in sys.argv
+hle_commands = '--hle-vblank' in sys.argv
 assert not own_fields or static_profile, 'own-fields requires the private static birth profile'
+assert not hle_commands or static_profile, 'HLE commands require the private static birth profile'
 def digest(path):
     key = str(path)
     if key not in header_hashes:
@@ -143,6 +145,13 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 subprocess.run(['python3',str(adapter/f'experimental/apply-{helper}-hooks.py'),
                                 str(adapter/'work/rpcs3'),str(destination)],check=True)
             subprocess.run(['python3',str(adapter/'experimental/apply-native-service-bindings.py'),str(overlay)],check=True)
+    if hle_commands:
+        # Preserve prior composed headers/EOF readers. Every source which can
+        # call a PPU command method is recompiled below, including ThinLTO roots.
+        gcm=overlay/'rpcs3/Emu/Cell/Modules/cellGcmSys.cpp'
+        gcm.parent.mkdir(parents=True,exist_ok=True)
+        if not gcm.exists():gcm.write_bytes(subprocess.check_output(['git','-C',str(adapter/'work/rpcs3'),'show','HEAD:rpcs3/Emu/Cell/Modules/cellGcmSys.cpp']))
+        subprocess.run(['python3',str(adapter/'experimental/apply-hle-command-hooks.py'),str(overlay)],check=True)
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -183,10 +192,33 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             pairs.append((overlay/'rpcs3/Emu'/relative,'/Emu/'+relative))
         for name in ('gcm_config','libio_state','game_state','avconf','video_config','usio_state','small_metadata','service_counters'):
             pairs.append((adapter/f'host/emucap_rpcs3_{name}.cpp','/emucap/emucap_rpcs3.cpp'))
+    # The adapter's scheduler/VBlank objects reference the opt-in sidecar even
+    # when its HLE profile is off; no unselected native command body is altered.
+    pairs += [(adapter/'experimental/native_hle_commands.cpp','/emucap/emucap_rpcs3.cpp')]
+    if hle_commands:
+        roots=['Cell/PPUThread.cpp','Cell/PPUModule.cpp','RSX/RSXThread.cpp','RSX/rsx_methods.cpp',
+               'Cell/lv2/sys_ppu_thread.cpp','Cell/lv2/sys_interrupt.cpp','Cell/Modules/cellFs.cpp',
+               'Cell/Modules/cellVdec.cpp','Cell/Modules/cellGcmSys.cpp']
+        actual=set()
+        for src in (adapter/'work/rpcs3/rpcs3').rglob('*.cpp'):
+            import re
+            if re.search(r'\bcmd_(?:push|list|pop|wait|get)\b',src.read_text(errors='replace')):actual.add(str(src.relative_to(adapter/'work/rpcs3/rpcs3/Emu')))
+        assert actual==set(roots)-{'Cell/Modules/cellGcmSys.cpp'},('native command caller coverage changed',actual)
+        for rel in roots:
+            src=overlay/'rpcs3/Emu'/rel
+            if not src.exists():
+                src.parent.mkdir(parents=True,exist_ok=True)
+                src.write_bytes(subprocess.check_output(['git','-C',str(adapter/'work/rpcs3'),'show','HEAD:rpcs3/Emu/'+rel]))
+            pairs.append((src,'/Emu/'+rel))
+        (overlay/'hle-command-roots.json').write_text(json.dumps({'recompiled_callers':roots,'out_of_line_definitions':'Cell/PPUThread.cpp'},indent=2))
     # Fingerprint every generated header and its overlay generator. No runtime
     # path enters the signature, so temporary directory names do not force rebuild.
     generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp')}
-    overlay_signature = b'native-overlay-v3' + json.dumps(sorted(generated)).encode()
+    # Adding the optional, uniquely named out-of-line sidecar header cannot
+    # affect unrelated include resolution. Its actual users remain dependency
+    # hashed; preserve the existing cache key for TUs which never include it.
+    stable_names=[p for p in generated if not p.endswith('/native_hle_commands.h')]
+    overlay_signature = b'native-overlay-v3' + json.dumps(sorted(stable_names)).encode()
     # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
     # its final composed source once, never duplicate the same object at link.
     unique_pairs=[];seen_sources={}

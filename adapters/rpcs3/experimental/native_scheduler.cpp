@@ -8,6 +8,7 @@
 #include "native_lv2.h"
 #include "native_timers.h"
 #include "native_vblank.h"
+#include "native_hle_commands.h"
 #include "scheduler.h"
 #include "Emu/emucap/emucap_rpcs3.h"
 #include "Emu/Cell/PPUThread.h"
@@ -151,6 +152,7 @@ bool settle_wait(ppu_thread& source) {
   }
 }
 bool fixture_phase_stop(ppu_thread& ppu) {
+  if (!native_hle_commands::idle()) return true;
   struct Stops {
     uint32_t address = 0;
     std::vector<uint32_t> phases;
@@ -222,6 +224,10 @@ bool admit(ppu_thread& ppu) {
 }
 bool instruction(ppu_thread& ppu) {
   if (!enabled()) return true;
+  std::string hle_error;
+  if (!native_hle_commands::synchronize(ppu,hle_error)) {
+    std::fprintf(stderr,"[emucap-native-hle] %s\n",hle_error.c_str());schedule.cancel();return false;
+  }
   if (!synchronize_vblank(ppu) || !synchronize_timers(ppu) || !deliver_deadlines(ppu)) return false;
   // PPUThread invokes this hook AFTER the native decoder executed one opcode.
   // Its charge is unconditional even when that opcode exited or preempted us.
@@ -282,6 +288,18 @@ bool begin_event_wait(ppu_thread& ppu) {
   if (!schedule.prepare_wait(ppu.id) || !settle_wait(ppu)) return false;
   native_lv2::publish_local(ppu);
   trace("native_wait.commit",&ppu);
+  return schedule.commit_wait(ppu.id);
+}
+bool prepare_command_wait(ppu_thread& ppu) {
+  if (!enabled()) return true;
+  lv2_obj::prepare_for_sleep(ppu);
+  return schedule.prepare_wait(ppu.id);
+}
+bool commit_command_wait(ppu_thread& ppu) {
+  if (!enabled()) return true;
+  if (!settle_wait(ppu)) return false;
+  native_lv2::publish_local(ppu);
+  trace("command_wait.commit",&ppu);
   return schedule.commit_wait(ppu.id);
 }
 bool begin_join_wait(ppu_thread& ppu, uint32_t target) {

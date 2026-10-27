@@ -2,6 +2,7 @@
 #include "stdafx.h"
 #include "native_vblank.h"
 #include "native_scheduler.h"
+#include "native_hle_commands.h"
 #include "Emu/emucap/emucap_rpcs3.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/lv2/sys_sync.h"
@@ -126,6 +127,7 @@ void rejection_receipt(::rsx::thread* owner,uint64_t deadline,const std::string&
 }
 bool post_checked(::rsx::thread* owner,uint64_t deadline,
                   const std::function<void(uint64_t)>& post,std::string& error) {
+  if(owner->isHLE)return native_hle_commands::post(*owner,deadline/80,post,error);
   PostTransaction tx(*owner);
   auto reject=[&](const char* reason){error=reason;rejection_receipt(owner,deadline,error,tx.queue,tx.context.owns_lock());return false;};
   if(!tx.context.owns_lock())return reject("context writer is active");
