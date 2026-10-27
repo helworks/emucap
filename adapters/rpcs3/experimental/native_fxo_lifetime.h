@@ -4,6 +4,7 @@
 #ifndef EMUCAP_RPCS3_NATIVE_FXO_LIFETIME_V1_H
 #define EMUCAP_RPCS3_NATIVE_FXO_LIFETIME_V1_H
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -25,6 +26,12 @@ private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// The real out-of-line frame owns Operation through the complete Native body,
+// including callbacks/local destruction and the second postponed-init drain.
+// Recipe callbacks capture references only: constructing them performs no FXO
+// access. This does not certify cleanup in Native -fno-exceptions callers.
+void outer_root_v1(const void* actual_container, const std::function<void()>& body);
 
 // A unique versioned OUTER frame is required at the actual callsite. Merely
 // changing Native template bodies could bind an old cached COMDAT definition.

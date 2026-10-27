@@ -51,6 +51,13 @@ Operation::Operation(const void* actual_container) {
   impl_=std::make_unique<Impl>(std::move(*token));
 }
 Operation::~Operation()=default;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void outer_root_v1(const void* actual_container, const std::function<void()>& body) {
+  Operation held(actual_container);
+  body();
+}
 struct Reader::Impl {
   fxo_lifecycle::Gate::Reader token;
   bool nonempty=false;

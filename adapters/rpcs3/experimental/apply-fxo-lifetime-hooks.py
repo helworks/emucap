@@ -20,11 +20,54 @@ CALL = re.compile(r'\bg_fxo\s*->\s*(init|need|reset|clear|save)\b')
 # whole functions and actual lifecycle calls until the next apostrophe.
 NONCODE = re.compile(r'''(?P<number>\b[0-9][A-Za-z0-9_'.]*(?:[eEpP][+-][A-Za-z0-9_'.]+)?)|//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''', re.S | re.X)
 MARKER = '// EMUCAP_FXO_LIFETIME_CALLS_V1'
+OUTER_ROOTS = {
+    Path('rpcs3/Emu/System.cpp'):
+        ('void init_fxo_for_exec(utils::serial* ar, bool full = false)\n{\n', 'init_fxo_for_exec'),
+    Path('rpcs3/Emu/Cell/lv2/sys_mmapper.cpp'):
+        ('void init_system_shared_memory()\n{\n', 'init_system_shared_memory'),
+}
 
 
 def code_only(text):
     return NONCODE.sub(lambda m: m[0] if m.lastgroup == 'number' else
                        ''.join('\n' if c == '\n' else ' ' for c in m[0]), text)
+
+
+def wrap_outer_root(text, signature, symbol):
+    code = code_only(text)
+    if code.count(signature) != 1:
+        raise SystemExit('missing/ambiguous outer root signature: ' + symbol)
+    begin = code.index(signature) + len(signature)
+    depth = 1
+    end = begin
+    while end < len(code):
+        if code[end] == '{':
+            depth += 1
+        elif code[end] == '}':
+            depth -= 1
+            if not depth:
+                break
+        end += 1
+    if depth:
+        raise SystemExit('unclosed outer root body: ' + symbol)
+    marker = '// EMUCAP_FXO_OUTER_ROOT_V1:' + symbol
+    prefix = ('\t' + marker + '\n'
+              '\treturn emucap_rpcs3::native_fxo_lifetime::outer_root_v1(g_fxo, [&]() {\n')
+    postfix = '\n\t});\n'
+    body = text[begin:end]
+    if marker in text:
+        if text.count(marker) != 1 or not body.startswith(prefix) or not body.endswith(postfix):
+            raise SystemExit('outer root wrapper drift: ' + symbol)
+        body = body[len(prefix):-len(postfix)]
+    else:
+        if 'outer_root_v1' in code[begin:end]:
+            raise SystemExit('unmarked outer root wrapper: ' + symbol)
+        # Do not reindent/rewrite the composed Native body. Its returns now
+        # return from this reference-only callback, then the original function.
+        text = text[:begin] + prefix + body + postfix + text[end:]
+    return text, {'symbol': symbol, 'signature': signature,
+                  'body_sha256': hashlib.sha256(body.encode()).hexdigest(),
+                  'frame': 'native_fxo_lifetime::outer_root_v1'}
 
 
 def inventory(source):
@@ -54,6 +97,7 @@ def apply(source, root):
     fs.preflight(paths)
     prepared = {}
     units = []
+    outer_roots = []
     for row in rows:
         path = Path(row['path'])
         text = fs.read_optional(path)
@@ -91,6 +135,9 @@ def apply(source, root):
                     if text.count(signature) != 1:
                         raise SystemExit('missing unique lifecycle seam: ' + signature)
                     text = text.replace(signature, signature + '\temucap_rpcs3::native_fxo_lifetime::' + call + '();\n', 1)
+        if path in OUTER_ROOTS:
+            text, outer = wrap_outer_root(text, *OUTER_ROOTS[path])
+            outer_roots.append({'path': str(path), **outer})
         prepared[path] = text
         units.append({'path': str(path), 'source_sha256': hashlib.sha256((source/path).read_bytes()).hexdigest(),
                       'overlay_sha256': hashlib.sha256(text.encode()).hexdigest(), 'sites': row['sites'],
@@ -112,9 +159,10 @@ def apply(source, root):
     prepared[typemap] = text
     manifest = {'pin': PIN, 'wrapper': 'native_fxo_lifetime::access_v1',
         'units': units, 'direct_site_count': sum(len(r['sites']) for r in rows),
+        'outer_roots': outer_roots,
         'native_mutator_bodies_changed': False, 'native_layout_changed': False,
         'complete_hook_coverage': False,
-        'remaining_contract': 'header emitters, aliases and callback/constructor outer scopes require verification'}
+        'remaining_contract': 'other header emitters, aliases/callback roots and effective Native object binding require verification'}
     prepared[Path('fxo-lifetime-manifest.json')] = json.dumps(manifest, indent=2) + '\n'
     fs.commit(prepared)
 
