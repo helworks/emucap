@@ -135,6 +135,64 @@ struct CpuState {
 	std::vector<std::pair<std::string, uint64_t>> registers;  // "cpu.pc" -> value
 };
 
+class Backend;
+class Producer;
+struct InputStorage;
+struct InputContext;
+
+enum class InputPurpose { live, restore, legacy_restore };
+enum class InputStatus { none, rejected, committed };
+struct InputPointer {
+	bool present = false, down = true;
+	int x = 0, y = 0;
+};
+struct InputRequest {
+	uint64_t mask = 0;
+	InputPointer pointer;
+};
+// Process-local identities only; never serialized as guest data or proof.
+struct InputTarget {
+	const void* storage = nullptr;
+	const Producer* producer = nullptr;
+	const Backend* backend = nullptr;
+	uint64_t session = 0;
+};
+struct InputReceipt {
+	InputStatus status = InputStatus::none;
+	InputPurpose purpose = InputPurpose::live;
+	InputTarget target;
+	uint64_t serial = 0;
+	InputRequest request;
+	bool engaged = false;
+};
+class InputCommit;
+// Acquire only in the actual execution owner, after any boundary ACK/wait.
+// The lease must remain on this thread and must not span waits, joins or
+// callbacks that attempt start/stop/reentrant input. No Native gate is implied.
+class InputWriter {
+	friend class InputCommit;
+	std::shared_ptr<InputContext> context_;
+	std::unique_lock<std::mutex> lock_;
+	std::thread::id owner_;
+public:
+	InputWriter() = default;
+	~InputWriter();
+	InputWriter(const InputWriter&) = delete;
+	InputWriter& operator=(const InputWriter&) = delete;
+	bool commit(InputReceipt&) noexcept;
+};
+class InputCommit {
+	friend class Producer;
+	std::shared_ptr<InputContext> context_;
+	explicit InputCommit(std::shared_ptr<InputContext> context) : context_(std::move(context)) {}
+	InputReceipt finish();
+public:
+	InputCommit() = default;
+	InputTarget target() const noexcept;
+	bool acquire(InputTarget expected, const InputRequest&, InputPurpose,
+	             InputWriter&, std::string& error) const;
+};
+
 class Backend {
 public:
 	virtual ~Backend() = default;
@@ -148,6 +206,18 @@ public:
 	virtual std::vector<std::string> button_names() const = 0;  // bit i = button_names()[i]
 	// Apply a held-button mask from the next emulated frame on (emulator thread).
 	virtual void set_buttons(uint64_t mask) = 0;
+	// Default preserves legacy pointer/buttons ordering; it does not guarantee
+	// rollback of legacy device effects on exceptions. The default uses short
+	// preflight/final leases and calls legacy virtuals WITHOUT a writer lease.
+	// Deferred/strict owners override this, acquire after ACK on their execution
+	// thread and call no arbitrary callback after the first journal/device effect.
+	virtual bool input_transaction(const InputRequest&, InputCommit,
+	                               InputReceipt&, std::string& error);
+	// Actual compatibility ingress for restore_input_override. A strict backend
+	// overrides this to REJECT before any Common store; the default preserves the
+	// old Common-only update and supplies no Native boundary/admission proof.
+	virtual bool legacy_restore_input(const InputRequest&, InputCommit,
+	                                 InputReceipt&, std::string& error);
 	// Pointer input (touch screens). Return false when unsupported.
 	virtual bool set_pointer(bool /*down*/, int /*x*/, int /*y*/) { return false; }
 	virtual bool has_pointer() const { return false; }
@@ -253,10 +323,13 @@ public:
 	// Restart replay has already applied the backend's input at the restored boundary. Keep
 	// the observable input override consistent before entry() or
 	// notify_restore_validated() can complete the pending load.
-	void restore_input_override(uint64_t mask) {
-		held_mask_ = mask;
-		override_engaged_ = mask != 0;
-	}
+	void restore_input_override(uint64_t mask);
+	// Explicit restore ingress, available only during this Producer's actual
+	// pending handoff phase. Caller applies Native replay under its own lease,
+	// then acquires this context with InputPurpose::restore; it must not append
+	// a new live event or call the public live-input ingress recursively.
+	bool prepare_restore_input(uint64_t mask, InputCommit&, std::string& error);
+	InputTarget input_target() const;
 
 	// Run a request synchronously on the calling (emulator) thread. Used by tests and --stdio.
 	std::string handle_line_now(const std::string& line);
@@ -294,6 +367,9 @@ private:
 	// Emulator-thread method bodies; return a full reply line or empty when deferred.
 	std::string run_job(const std::shared_ptr<Job>& job);
 	void complete_step(const char* status, const char* reason);
+	enum class RestoreTransition { checkpoint, frame_entry };
+	enum class RestoreClose { rejected, already_validated, validated };
+	RestoreClose close_restore_phase(RestoreTransition);
 
 	Backend& backend_;
 	std::thread transport_;
@@ -326,8 +402,12 @@ private:
 	uint64_t step_frame_before_ = 0;
 	bool step_was_running_ = false;
 
-	std::atomic<uint64_t> held_mask_{0};
-	std::atomic<bool> override_engaged_{false};
+	InputCommit make_input_commit(const InputRequest&, InputPurpose, std::string& error);
+	std::shared_ptr<InputStorage> input_state_;
+	// References preserve existing local reads; commit storage itself is retained
+	// by InputCommit and never dereferences a destroyed Producer.
+	std::atomic<uint64_t>& held_mask_;
+	std::atomic<bool>& override_engaged_;
 	std::atomic<bool> halted_{false};
 
 	std::mutex stop_mutex_; // Serializes handle creation and concurrent shutdowns.

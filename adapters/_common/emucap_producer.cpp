@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -510,11 +512,204 @@ bool write_file_atomic(const std::string& path, const std::vector<uint8_t>& data
 	return true;
 }
 
+// ---- Retained Common input transaction (no Native gate/receipt admission) -----------------------
+
+struct InputStorage {
+	std::mutex mutex;
+	bool alive = true, restore_issued = false, restore_closed = false;
+	InputTarget target;
+	InputReceipt selected_restore;
+	uint64_t next_serial = 0, last_serial = 0;
+	std::atomic<uint64_t> mask{0};
+	std::atomic<bool> engaged{false};
+};
+struct InputContext {
+	std::shared_ptr<InputStorage> storage;
+	InputReceipt receipt;
+};
+namespace {
+thread_local const InputStorage* input_writer_state = nullptr;
+bool same_input_target(const InputTarget& a, const InputTarget& b) noexcept {
+	return a.storage == b.storage && a.producer == b.producer &&
+	       a.backend == b.backend && a.session == b.session;
+}
+bool same_input_request(const InputRequest& a, const InputRequest& b) noexcept {
+	return a.mask == b.mask && a.pointer.present == b.pointer.present &&
+	       a.pointer.down == b.pointer.down && a.pointer.x == b.pointer.x && a.pointer.y == b.pointer.y;
+}
+bool is_selected_restore(const InputStorage& state, const InputReceipt& receipt) noexcept {
+	const auto& selected = state.selected_restore;
+	return state.restore_issued && selected.purpose == InputPurpose::restore &&
+	       receipt.purpose == InputPurpose::restore && selected.serial &&
+	       selected.serial == receipt.serial && same_input_target(selected.target, state.target) &&
+	       same_input_target(selected.target, receipt.target) &&
+	       same_input_request(selected.request, receipt.request);
+}
+bool selected_restore_ready(const InputStorage& state) noexcept {
+	const auto& selected = state.selected_restore;
+	return is_selected_restore(state, selected) && selected.status == InputStatus::committed &&
+	       selected.serial == state.last_serial &&
+	       selected.request.mask == state.mask.load(std::memory_order_relaxed) &&
+	       selected.engaged == state.engaged.load(std::memory_order_relaxed) &&
+	       selected.engaged == (selected.request.mask != 0);
+}
+}
+InputTarget InputCommit::target() const noexcept {
+	return context_ ? context_->receipt.target : InputTarget{};
+}
+bool InputCommit::acquire(InputTarget expected, const InputRequest& request, InputPurpose purpose,
+                          InputWriter& output, std::string& error) const {
+	if (!context_ || output.lock_.owns_lock() || input_writer_state) {
+		error = "missing/reentrant input context or occupied writer"; return false;
+	}
+	auto state = context_->storage;
+	std::unique_lock<std::mutex> lock(state->mutex, std::try_to_lock);
+	if (!lock.owns_lock()) { error = "Common input writer is busy"; return false; }
+	const auto& receipt = context_->receipt;
+	if (!state->alive || !same_input_target(expected, state->target) ||
+	    !same_input_target(receipt.target, expected) ||
+	    !same_input_request(receipt.request, request) || receipt.purpose != purpose ||
+	    !receipt.serial || receipt.serial <= state->last_serial || receipt.status != InputStatus::none ||
+	    (purpose == InputPurpose::restore && (state->restore_closed ||
+	      !is_selected_restore(*state, receipt) || state->selected_restore.status != InputStatus::none))) {
+		error = "stale/foreign/stopped/consumed input context"; return false;
+	}
+	output.context_ = context_; output.lock_ = std::move(lock);
+	output.owner_ = std::this_thread::get_id(); input_writer_state = state.get();
+	error.clear(); return true;
+}
+InputWriter::~InputWriter() {
+	if (!lock_.owns_lock()) return;
+	if (owner_ != std::this_thread::get_id()) std::terminate();
+	input_writer_state = nullptr;
+}
+bool InputWriter::commit(InputReceipt& output) noexcept {
+	if (!lock_.owns_lock() || owner_ != std::this_thread::get_id() ||
+	    !context_ || context_->receipt.status != InputStatus::none) return false;
+	auto& state = *context_->storage;
+	if (context_->receipt.purpose == InputPurpose::restore && (state.restore_closed ||
+	    !is_selected_restore(state, context_->receipt) || state.selected_restore.status != InputStatus::none)) return false;
+	// Admission and revocation use the same retained mutex. No callback,
+	// allocation or Producer dereference occurs in this exactly-once tail.
+	state.mask.store(context_->receipt.request.mask, std::memory_order_relaxed);
+	state.engaged.store(context_->receipt.request.mask != 0, std::memory_order_relaxed);
+	state.last_serial = context_->receipt.serial;
+	context_->receipt.engaged = context_->receipt.request.mask != 0;
+	context_->receipt.status = InputStatus::committed;
+	if (context_->receipt.purpose == InputPurpose::restore) state.selected_restore = context_->receipt;
+	output = context_->receipt;
+	return true;
+}
+InputReceipt InputCommit::finish() {
+	if (!context_) return {};
+	if (input_writer_state) throw std::logic_error("input backend returned while retaining a writer lease");
+	std::lock_guard<std::mutex> lock(context_->storage->mutex);
+	if (context_->receipt.status == InputStatus::none) context_->receipt.status = InputStatus::rejected;
+	return context_->receipt;
+}
+bool Backend::input_transaction(const InputRequest& request, InputCommit commit,
+                                InputReceipt& receipt, std::string& error) {
+	receipt = {};
+	if (commit.target().backend != this) { error = "foreign input backend"; return false; }
+	const auto preflight = [&]() {
+		InputWriter short_lease;
+		return commit.acquire(commit.target(), request, InputPurpose::live, short_lease, error);
+	};
+	if (!preflight()) return false;
+	// Legacy virtuals may wait for cancel_pending(). Never carry the Common
+	// writer into ANY such callback: stop must revoke before it can cancel.
+	if (request.pointer.present) {
+		const bool supported = has_pointer();
+		if (supported) {
+			if (!preflight()) return false;
+			set_pointer(request.pointer.down, request.pointer.x, request.pointer.y);
+		}
+	}
+	if (!preflight()) return false;
+	set_buttons(request.mask);
+	// Device effects above are legacy/non-atomic. A stop or newer request may
+	// have won meanwhile; revalidate before the noexcept Common-only tail.
+	InputWriter writer;
+	if (!commit.acquire(commit.target(), request, InputPurpose::live, writer, error)) return false;
+	return writer.commit(receipt);
+}
+bool Backend::legacy_restore_input(const InputRequest& request, InputCommit commit,
+                                   InputReceipt& receipt, std::string& error) {
+	receipt = {};
+	if (commit.target().backend != this) { error = "foreign legacy restore backend"; return false; }
+	InputWriter writer;
+	if (!commit.acquire(commit.target(), request, InputPurpose::legacy_restore, writer, error)) return false;
+	return writer.commit(receipt); // Common only: no set_buttons, no Native proof.
+}
+
 // ---- Producer ---------------------------------------------------------------------------------
 
-Producer::Producer(Backend& backend) : backend_(backend) {}
+Producer::Producer(Backend& backend) : backend_(backend), input_state_(std::make_shared<InputStorage>()),
+	held_mask_(input_state_->mask), override_engaged_(input_state_->engaged) {
+	input_state_->target = {input_state_.get(), this, &backend, 1};
+}
 
 Producer::~Producer() { stop(); }
+
+InputTarget Producer::input_target() const {
+	std::unique_lock<std::mutex> lock(input_state_->mutex, std::defer_lock);
+	if (input_writer_state != input_state_.get()) lock.lock();
+	return input_state_->target;
+}
+InputCommit Producer::make_input_commit(const InputRequest& request, InputPurpose purpose, std::string& error) {
+	if (input_writer_state) { error = "reentrant input ingress"; return {}; }
+	if (purpose == InputPurpose::restore) { error = "restore requires its actual handoff preparation ingress"; return {}; }
+	std::lock_guard<std::mutex> lock(input_state_->mutex);
+	if (!input_state_->alive || input_state_->next_serial == std::numeric_limits<uint64_t>::max()) {
+		error = "input lifetime revoked or serial exhausted"; return {};
+	}
+	auto context = std::make_shared<InputContext>();
+	context->storage = input_state_; context->receipt.target = input_state_->target;
+	context->receipt.serial = ++input_state_->next_serial;
+	context->receipt.request = request; context->receipt.purpose = purpose;
+	error.clear(); return InputCommit(std::move(context));
+}
+bool Producer::prepare_restore_input(uint64_t mask, InputCommit& output, std::string& error) {
+	output = {};
+	if (input_writer_state) { error = "restore ingress cannot reenter an input writer"; return false; }
+	const auto names = backend_.button_names();
+	if (names.size() > 64 || (names.size() < 64 && (mask >> names.size()))) {
+		error = "unknown restored input mask"; return false;
+	}
+	// Allocate before taking the phase lock; publish the selected receipt and
+	// emitted context together. Readiness is NOT inferred from issued or mask.
+	auto context = std::make_shared<InputContext>();
+	context->storage = input_state_;
+	context->receipt.request.mask = mask;
+	context->receipt.purpose = InputPurpose::restore;
+	std::lock_guard<std::mutex> lock(input_state_->mutex);
+	if (!input_state_->alive || !started_ || !restoring_.load() || quit_.load() ||
+	    restore_validated_.load() || input_state_->restore_issued ||
+	    input_state_->next_serial == std::numeric_limits<uint64_t>::max()) {
+		error = "restore input requires the current pending handoff"; return false;
+	}
+	context->receipt.target = input_state_->target;
+	context->receipt.serial = ++input_state_->next_serial;
+	input_state_->selected_restore = context->receipt;
+	input_state_->restore_issued = true;
+	output = InputCommit(std::move(context));
+	error.clear(); return true;
+}
+void Producer::restore_input_override(uint64_t mask) {
+	const auto names = backend_.button_names();
+	if (names.size() > 64 || (names.size() < 64 && (mask >> names.size())))
+		throw std::runtime_error("unknown legacy restore mask");
+	InputRequest request; request.mask = mask;
+	std::string error;
+	auto context = make_input_commit(request, InputPurpose::legacy_restore, error);
+	if (!context.target().storage) throw std::runtime_error(error);
+	InputReceipt supplied;
+	try { (void)backend_.legacy_restore_input(request, context, supplied, error); }
+	catch (const std::exception& e) { error = e.what(); }
+	catch (...) { error = "legacy restore backend threw"; }
+	if (context.finish().status != InputStatus::committed)
+		throw std::runtime_error(error.empty() ? "legacy restore rejected" : error);
+}
 
 void Producer::read_handoff() {
 	if (handoff_read_) return;
@@ -544,7 +739,16 @@ void Producer::read_handoff() {
 }
 
 bool Producer::start() {
+	if (input_writer_state) throw std::logic_error("start must run outside the input writer lease");
 	std::lock_guard<std::mutex> lifecycle_lock(stop_mutex_);
+	{
+		std::lock_guard<std::mutex> lock(input_state_->mutex);
+		if (!input_state_->alive) return false; // stop is terminal; recreate for a new session.
+		if (!started_) {
+			if (input_state_->target.session == std::numeric_limits<uint64_t>::max()) return false;
+			++input_state_->target.session; // Revoke standalone/pre-launch contexts.
+		}
+	}
 	if (started_) return true;
 	read_handoff();
 	restoring_ = handoff_fd_ >= 0;
@@ -636,7 +840,14 @@ void Producer::service_main() {
 }
 
 void Producer::stop() {
+	if (input_writer_state)
+		throw std::logic_error("stop must run outside the input writer lease");
 	std::lock_guard<std::mutex> lifecycle_lock(stop_mutex_);
+	{
+		std::lock_guard<std::mutex> lock(input_state_->mutex);
+		input_state_->alive = false;
+	}
+	// Revoke before cancellation/drain; retain no input mutex across either join.
 	quit_ = true;
 	if (started_ && backend_.self_paced()) backend_.cancel_pending();
 	startup_cv_.notify_all();
@@ -777,9 +988,15 @@ Json Producer::status() const {
 	s.set("execution_limits", execution_limits());
 	Json input = Json::object();
 	input.set("observable", Json(true));
-	input.set("engaged", Json(override_engaged_.load()));
-	input.set("mode", Json(override_engaged_.load() ? "persistent" : "native"));
-	input.set("pressed_mask", Json((unsigned long long)held_mask_));
+	uint64_t held; bool engaged;
+	{
+		std::unique_lock<std::mutex> lock(input_state_->mutex, std::defer_lock);
+		if (input_writer_state != input_state_.get()) lock.lock();
+		held = held_mask_.load(); engaged = override_engaged_.load();
+	}
+	input.set("engaged", Json(engaged));
+	input.set("mode", Json(engaged ? "persistent" : "native"));
+	input.set("pressed_mask", Json((unsigned long long)held));
 	s.set("input_override", input);
 	Json start = Json::object();
 	start.set("requested_frozen", Json(start_frozen_));
@@ -1094,18 +1311,36 @@ std::string Producer::handle_line_now(const std::string& line) {
 	return ok(id, [] { Json w = Json::object(); w.set("status", Json("deferred")); return w; }());
 }
 
+Producer::RestoreClose Producer::close_restore_phase(RestoreTransition source) {
+	std::unique_lock<std::mutex> lock(input_state_->mutex, std::defer_lock);
+	if (input_writer_state && input_writer_state != input_state_.get()) return RestoreClose::rejected;
+	if (!input_writer_state) lock.lock();
+	if (!input_state_->alive || !started_ || !restoring_.load() || quit_) return RestoreClose::rejected;
+	if (restore_validated_.load())
+		return input_state_->restore_closed ? RestoreClose::already_validated : RestoreClose::rejected;
+	// Only the selected context's ACTUAL commit can satisfy an issued restore.
+	// None/zero/equal values, a live/legacy commit or an unrelated serial cannot.
+	if (input_state_->restore_issued && !selected_restore_ready(*input_state_)) return RestoreClose::rejected;
+	if (source == RestoreTransition::checkpoint) at_entry_ = false;
+	else at_entry_ = true;
+	// Both actual validation paths close the retained context under the SAME
+	// mutex before publishing the marker. This frame ends before entry parks.
+	input_state_->restore_closed = true;
+	restore_validated_.store(true);
+	return RestoreClose::validated;
+}
+
 bool Producer::notify_restore_validated() {
-	if (!started_ || !restoring_.load() || quit_ || restore_validated_.load()) return false;
-	at_entry_ = false;
-	bool expected = false;
-	return restore_validated_.compare_exchange_strong(expected, true);
+	return close_restore_phase(RestoreTransition::checkpoint) == RestoreClose::validated;
 }
 
 // Frame-paced restart hosts validate replay before calling entry() and park here.
 void Producer::entry() {
+	if (input_writer_state) throw std::logic_error("entry must run outside the input writer lease");
 	if (!started_) return;
+	if (restoring_.load() && close_restore_phase(RestoreTransition::frame_entry) == RestoreClose::rejected)
+		throw std::runtime_error("restore input is not committed for frame entry");
 	at_entry_ = true;
-	if (restoring_.load()) restore_validated_ = true;
 	park();
 	at_entry_ = false;
 }
@@ -1302,6 +1537,7 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 		const Json& buttons = p.get("buttons");
 		if (!buttons.is_null() && !buttons.is_array()) return err(id, "bad_params", "buttons must be an array of names");
 		auto names = backend_.button_names();
+		if (names.size() > 64) return err(id, "unsupported", "too many input buttons");
 		uint64_t mask = 0;
 		Json applied = Json::array();
 		for (const auto& item : buttons.items()) {
@@ -1316,16 +1552,27 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 			mask |= 1ull << (it - names.begin());
 			applied.push(Json(name));
 		}
-		if (p.has("pointer") && backend_.has_pointer()) {
+		InputRequest request; request.mask = mask;
+		if (p.has("pointer")) {
 			const Json& ptr = p.get("pointer");
 			uint64_t x = 0, y = 0;
-			ptr.get("x").as_u64(x);
-			ptr.get("y").as_u64(y);
-			backend_.set_pointer(ptr.get("down").is_bool() ? ptr.get("down").as_bool() : true, (int)x, (int)y);
+			if (!ptr.is_object() || !ptr.get("x").as_u64(x) || !ptr.get("y").as_u64(y) ||
+			    x > uint64_t(std::numeric_limits<int>::max()) || y > uint64_t(std::numeric_limits<int>::max()) ||
+			    (ptr.has("down") && !ptr.get("down").is_bool()))
+				return err(id, "bad_params", "invalid input pointer");
+			request.pointer = {true, ptr.has("down") ? ptr.get("down").as_bool() : true, int(x), int(y)};
 		}
-		held_mask_ = mask;
-		override_engaged_ = mask != 0;
-		backend_.set_buttons(mask);
+		std::string input_error;
+		InputCommit commit = make_input_commit(request, InputPurpose::live, input_error);
+		if (!commit.target().storage) return err(id, "input_rejected", input_error);
+		InputReceipt supplied;
+		try { (void)backend_.input_transaction(request, commit, supplied, input_error); }
+		catch (const std::exception& e) { input_error = e.what(); }
+		catch (...) { input_error = "input backend threw"; }
+		const auto receipt = commit.finish();
+		// A backend's bool/receipt cannot invent a commit or erase one already done.
+		if (receipt.status != InputStatus::committed)
+			return err(id, "input_rejected", input_error.empty() ? "input was not committed" : input_error);
 		Json r = Json::object();
 		r.set("status", Json("completed"));
 		r.set("applied", Json(true));
@@ -1333,7 +1580,7 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 		std::snprintf(mask_text, sizeof(mask_text), "0x%llx", (unsigned long long)mask);
 		r.set("applied_mask", Json(mask_text));
 		r.set("applied_buttons", applied);
-		r.set("override_engaged", Json(override_engaged_.load()));
+		r.set("override_engaged", Json(receipt.engaged));
 		return ok(id, r);
 	}
 	if (method == "get_state") {
