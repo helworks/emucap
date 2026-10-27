@@ -11,10 +11,11 @@ static void check(bool ok,const char* why) {
     if(!ok) { ++failures; std::fprintf(stderr,"FAIL: %s\n",why); }
 }
 static bool same(const Snapshot& a,const Snapshot& b) {
-    if(a.frame!=b.frame || a.witness!=b.witness || a.events.size()!=b.events.size()) return false;
+    auto position=[](const Position& x,const Position& y) { return x.tick==y.tick && x.actor==y.actor && x.sequence==y.sequence; };
+    if(a.frame!=b.frame || !position(a.position,b.position) || a.witness!=b.witness || a.events.size()!=b.events.size()) return false;
     for(size_t i=0;i<a.events.size();++i) {
         const auto &x=a.events[i],&y=b.events[i];
-        if(x.frame!=y.frame || x.kind!=y.kind || x.region!=y.region || x.address!=y.address || x.data!=y.data) return false;
+        if(x.frame!=y.frame || !position(x.position,y.position) || x.kind!=y.kind || x.region!=y.region || x.address!=y.address || x.data!=y.data) return false;
     }
     return true;
 }
@@ -26,12 +27,15 @@ static void overwrite(std::vector<uint8_t>& bytes,size_t at,uint64_t value,unsig
 }
 // Deliberately independent of codec helpers; also permits malformed semantic cases.
 static std::vector<uint8_t> raw(const Snapshot& s) {
-    std::vector<uint8_t> bytes{'R','P','C','R','P','L','1',0};
+    std::vector<uint8_t> bytes{'R','P','C','R','P','L','2',0};
     put(bytes,s.frame,8);
+    put(bytes,s.position.tick,8); put(bytes,s.position.actor,8); put(bytes,s.position.sequence,8);
     for(auto value:s.witness) put(bytes,value,8);
     put(bytes,s.events.size(),8);
     for(const auto& e:s.events) {
-        put(bytes,e.frame,8); put(bytes,e.kind,1); put(bytes,e.region,1);
+        put(bytes,e.frame,8);
+        put(bytes,e.position.tick,8); put(bytes,e.position.actor,8); put(bytes,e.position.sequence,8);
+        put(bytes,e.kind,1); put(bytes,e.region,1);
         put(bytes,e.address,8); put(bytes,e.data.size(),8);
         bytes.insert(bytes.end(),e.data.begin(),e.data.end());
     }
@@ -63,14 +67,15 @@ int main() {
     roundtrip(base,"mixed VM/main writes and button events encode");
     roundtrip(Snapshot{},"empty frame-zero snapshot is valid");
     auto bytes=encode(base);
-    check(bytes.size()==167,"fixed header and event widths are stable");
+    check(bytes.size()==287,"instruction checkpoints are mandatory in the wire format");
     for(size_t i=0;i<8;++i) {
         auto bad=bytes; bad[i]^=1; rejects(bad,"all magic bytes, including terminal NUL, are checked");
     }
     for(size_t n=0;n<bytes.size();++n)
         rejects(std::vector<uint8_t>(bytes.begin(),bytes.begin()+n),"every truncated prefix is rejected");
     auto bad=bytes; bad.push_back(0); rejects(bad,"trailing bytes are rejected");
-    bad=bytes; overwrite(bad,48,UINT64_MAX,8); rejects(bad,"unbounded event count is rejected before allocation");
+    bad=bytes; overwrite(bad,72,UINT64_MAX,8); rejects(bad,"unbounded event count is rejected before allocation");
+    bad=bytes; bad[6]='1'; rejects(bad,"frame-only journals cannot supply instruction checkpoints");
 
     auto s=base; s.events[1].frame=10; rejects(raw(s),"events after snapshot are rejected");
     s=base; s.events[1].frame=4; rejects(raw(s),"retroactive frame order is rejected");
@@ -98,14 +103,34 @@ int main() {
     roundtrip({0,base.witness,{{0,1,0,0,{1}},{0,1,1,0,{2}}}},"mapping availability is deferred to the backend");
 
     s={0,base.witness,{{0,1,0,0x10000,{1}}}};
-    bad=raw(s); overwrite(bad,74,UINT64_MAX,8); rejects(bad,"hostile 64-bit data length cannot overflow parsing");
-    bad=raw(s); overwrite(bad,74,2,8); rejects(bad,"declared write bytes must be present");
+    bad=raw(s); overwrite(bad,122,UINT64_MAX,8); rejects(bad,"hostile 64-bit data length cannot overflow parsing");
+    bad=raw(s); overwrite(bad,122,2,8); rejects(bad,"declared write bytes must be present");
     std::vector<uint8_t> output{7,8,9}; const auto before=output; std::string error;
     s.events[0].region=255;
     check(!encode(s,output,error) && output==before && !error.empty(),"checked encode rejects invalid event without changing output");
     bool threw=false;
     try { (void)encode(s); } catch(const std::invalid_argument&) { threw=true; }
     check(threw,"convenience encode refuses invalid snapshots");
+    s=base;
+    s.position={100,4,200};
+    s.events[0].position={0,1,1}; s.events[1].position={20,2,30};
+    s.events[2].position={20,2,30}; s.events[3].position=s.position;
+    roundtrip(s,"instruction position distinguishes events in the same video frame");
+    auto checkpoint=s;
+    checkpoint.events[1].position.tick=101; rejects(raw(checkpoint),"event tick after snapshot is rejected");
+    checkpoint=s;
+    checkpoint.events[1].position.sequence=201; rejects(raw(checkpoint),"event sequence after snapshot is rejected");
+    checkpoint=s;
+    checkpoint.events[2].position.tick=19; rejects(raw(checkpoint),"retroactive instruction tick is rejected");
+    checkpoint=s;
+    checkpoint.events[2].position.sequence=29; rejects(raw(checkpoint),"retroactive logical sequence is rejected");
+    checkpoint=s;
+    checkpoint.events[2].position.actor=3; rejects(raw(checkpoint),"actor cannot change within an identical checkpoint");
+    checkpoint=s;
+    checkpoint.events[3].position.actor=3; rejects(raw(checkpoint),"snapshot actor must match its last identical checkpoint");
+    checkpoint={}; checkpoint.position={UINT64_MAX,UINT64_MAX,UINT64_MAX};
+    checkpoint.events={{0,0,0,0,{},checkpoint.position}};
+    roundtrip(checkpoint,"all instruction checkpoint words retain their full width");
     std::printf("rpcs3 replay codec: %u checks, %u failures\n",checks,failures);
     return failures ? 1 : 0;
 }
