@@ -44,6 +44,22 @@ nine caller override records are retained at
 This profile requires an empty graphics FIFO and no flip handler. Active FIFO,
 busy-callback delivery, graphics/menu, full witnesses and replay remain open.
 
+The separate packet profile builds with `--rsx-turns --hle-vblank --static-profile`
+and opts in with `EMUCAP_RPCS3_RSX_TURNS=development-packet-v1`. Two fresh Null
+processes agree at all four complete checkpoints with binary SHA256
+`19f1847b393e959790187389031f912fd5e92b078408694988d9dd73d3a0ad9e`.
+A real imported GCM context consumes its 1024-word NOP prefix and one Guest
+SET_REFERENCE packet: REF is `0x13579bdf`, raw/internal GET equals PUT `0x1008`,
+no arguments remain, and the actual RSX owner returns to an idle parked turn.
+The typed FIFO reader captures only the completed native cache prefix under
+the actual Core event; aborted fills reject. Eight trace errors are empty and
+both processes stop normally. The 193-input/97-object provenance and strict
+receipt are preserved under `rpcs3-rsx-native-source-2/manifest.json` and
+`rpcs3-rsx-reference-real2-receipt.json` in the workspace evidence directory.
+This profile requires a single RSX owner, atomic FIFO fetch and zero driver
+wake delay. An unresolved label rejects before the native host wait. General
+GPU waits, flip handlers, Vulkan/menu, complete witnesses and replay remain open.
+
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
 actual delegated lease. VBlank preflight retains context, IDM and queue locks
