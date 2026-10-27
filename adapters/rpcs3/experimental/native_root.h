@@ -10,7 +10,24 @@
 #include "native_fxo_lifetime.h"
 #include "emucap_rpcs3_diagnostic_identity.h"
 class reader_lock;
+namespace emucap_rpcs3::native_lifecycle {template<class Cut> class RawFrame;}
 namespace emucap_rpcs3::native_root {
+// Serialize completely before the FINAL retained check. The publisher receives
+// owned bytes only AFTER that callback and its immediate actual post-check.
+// No caller callback runs after commit; the outer local frame retains locks.
+template<class Held,class Serialize,class Publish> bool publish_retained(
+    Held&& held,Serialize&& serialize,Publish&& publish,std::string& error) {
+#if defined(__cpp_exceptions)
+  try {
+#endif
+    if(!held(error))return false;
+    auto bytes=serialize();
+    if(!held(error))return false; // FINAL, POSTserialize and BEFORE publication
+    return publish(bytes,error);
+#if defined(__cpp_exceptions)
+  }catch(...) {error="Root serialization/publication failed";return false;}
+#endif
+}
 // The Native instantiation binds the actual non-unlockable reader_lock and
 // locally retained FXO Reader; neither object may outlive this stack frame.
 template<class Reader,class IdmLock> class IdentityCut {
@@ -88,9 +105,11 @@ struct Status {
 // means a valid diagnostic was published, never that Root was admitted.
 bool capture(uint64_t generation,const std::function<bool()>& frozen,
              const observe::Partial&,Status&,std::string& error,
-             const NativeIdentityCut* cut=nullptr);
+             const NativeIdentityCut* cut=nullptr,
+             native_lifecycle::RawFrame<NativeIdentityCut>* raw_frame=nullptr);
 bool write_trace(const Status&,uint64_t tick,uint64_t actor,uint64_t sequence,
-                 const std::string& path,std::string& error);
+                 const std::string& path,std::string& error,
+                 native_lifecycle::RawFrame<NativeIdentityCut>* raw_frame=nullptr);
 // Explicit private Native diagnostic: exercise the real consumer under a valid
 // held boundary with stale/incomplete origin metadata. No Guest mutation.
 bool test_provenance_rejections(uint64_t,const std::function<bool()>&,

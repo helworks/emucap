@@ -2,6 +2,7 @@
 #include "stdafx.h"
 #include "native_root.h"
 #include "native_observe.h"
+#include "native_lifecycle.h"
 #include "admission_observer.h"
 #include "emucap_rpcs3_fxo_admission.h"
 #include "emucap_rpcs3_observation_guard.h"
@@ -14,7 +15,7 @@
 namespace emucap_rpcs3::native_root {
 bool capture(uint64_t generation,const std::function<bool()>& frozen,
              const observe::Partial& captured,Status& output,std::string& error,
-             const NativeIdentityCut* cut) {
+             const NativeIdentityCut* cut,native_lifecycle::NativeRawFrame* raw_frame) {
   output={};
   if(!generation||!captured.capture_complete||!captured.capture_serial||
      captured.capture_generation!=generation) {
@@ -44,7 +45,9 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
        captured.lifecycle!=expected_lifecycle) {
       error="Native Root capture provenance changed during callback";return false;
     }
-    return !expected_exact||(cut&&validate_exact_origin(generation,captured,*cut,error));
+    if(expected_exact&&(!cut||!validate_exact_origin(generation,captured,*cut,error)))return false;
+    if(raw_frame&&(!cut||!raw_frame->bound(*cut,captured,error)))return false;
+    return true;
   };
   const auto retained=[&] {
     if(!same_capture())return false;
@@ -60,7 +63,7 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
 #endif
     const bool still_retained=same_capture();
     if(!accepted&&still_retained)error="Native Root retained callback rejected";
-    return accepted&&still_retained;
+    return accepted&&still_retained&&(!raw_frame||raw_frame->check(error));
   };
   // EMUCAP_ROOT_RETAINED_END
   observation_guard::Guard<&::rsx::get_current_renderer> guard(generation,retained);
@@ -96,6 +99,18 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
         error="stale/foreign/duplicate individual lifecycle receipt";return false;
       }
       seen[kind-1]=true;
+      if(family.family==lifecycle_state::Family::raw_spu_cleanup&&
+         family.outcome!=lifecycle_state::Outcome::unsupported) {
+        if(!raw_frame||!raw_frame->raw().engaged()||!raw_frame->check(error)||family.words.size()!=7) {
+          error="Raw lifecycle receipt lacks the local retained class mutex/six globals";return false;
+        }
+        for(size_t i=1;i<7;++i) {
+          const auto key=i==1?std::string("g_raw_spu_ctr"):"g_raw_spu_id."+std::to_string(i-2);
+          if(family.words[i].first!=key||family.words[i].second!=0) {
+            error="Raw lifecycle globals differ from the supported exact zero class";return false;
+          }
+        }
+      }
       if(family.outcome==lifecycle_state::Outcome::captured) {
         const auto name=std::string(lifecycle_state::family_name(family.family));
         if(!family.present||family.words.empty()||!typed.emplace(name,family.words.size()).second) {
@@ -191,7 +206,22 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   output=std::move(result);error.clear();return true;
 }
 bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequence,
-                 const std::string& path,std::string& error) {
+                 const std::string& path,std::string& error,native_lifecycle::NativeRawFrame* raw_frame) {
+  const auto held=[&](std::string& why){
+    bool has_raw=false;
+    for(const auto& family:status.lifecycle_status)if(family.family==lifecycle_state::Family::raw_spu_cleanup&&
+        family.outcome!=lifecycle_state::Outcome::unsupported)has_raw=true;
+    if(has_raw&&(!raw_frame||!raw_frame->raw().engaged())){why="Raw Root publication lost its class hold";return false;}
+    if(!raw_frame)return true;
+    const auto origin=raw_frame->origin();
+    const auto& lifecycle=raw_frame->lifecycle();
+    if(origin.generation!=status.generation||origin.serial!=status.capture_serial||
+       (lifecycle?lifecycle->families!=status.lifecycle_status:!status.lifecycle_status.empty())) {
+      why="Raw Root publication is foreign or changed";return false;
+    }
+    return raw_frame->check(why);
+  };
+  return publish_retained(held,[&]{
   using emucap_producer::Json;
   Json root=Json::object();root.set("schema",Json(1));
   root.set("generation",Json(static_cast<unsigned long long>(status.generation)));
@@ -236,11 +266,14 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
     families.push(std::move(row));
   }
   root.set("families",families);
-  std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path(path).parent_path(),ec);
-  if(ec){error="cannot create Native Root diagnostic directory: "+ec.message();return false;}
   const auto text=root.dump()+"\n";
-  return emucap_producer::write_file_atomic(path,std::vector<uint8_t>(text.begin(),text.end()),error);
+  return std::vector<uint8_t>(text.begin(),text.end());
+  },[&](const auto& bytes,std::string& why){
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(),ec);
+    if(ec){why="cannot create Native Root diagnostic directory: "+ec.message();return false;}
+    return emucap_producer::write_file_atomic(path,bytes,why);
+  },error);
 }
 bool test_provenance_rejections(uint64_t generation,const std::function<bool()>& frozen,
     const observe::Partial& current,std::vector<std::string>& verified,std::string& error) {

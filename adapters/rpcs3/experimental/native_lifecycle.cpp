@@ -8,10 +8,11 @@
 namespace emucap_rpcs3::native_lifecycle {
 bool capture(const native_root::NativeIdentityCut& cut,const observe::Partial& source,
     const std::function<bool()>& frozen,std::span<const lifecycle_state::ContainerRef> containers,
-    lifecycle_state::Individual& output,std::string& error) {
+    lifecycle_state::Individual& output,std::string& error,NativeRawFrame* raw_frame) {
   const auto& origin=source.identity_origin;
   const lifecycle_state::Origin expected{origin.generation,origin.serial,origin.reader,origin.idm_lock};
   const auto held=retain_capture(cut,source,frozen);
+  std::optional<raw_spu_lease::Snapshot> raw_globals;
   lifecycle_state::VerifyDependencies class_dependencies=[&](
       lifecycle_state::Family family,bool,uint64_t generation,std::string& why) {
     if(generation!=expected.generation||!held(expected,why))return false;
@@ -35,12 +36,37 @@ bool capture(const native_root::NativeIdentityCut& cut,const observe::Partial& s
       // the physical Reader remains retained until Root publication finishes.
       return held(expected,why);
     }
-    case lifecycle_state::Family::raw_spu_cleanup:
+    case lifecycle_state::Family::raw_spu_cleanup: {
+#ifdef EMUCAP_RPCS3_RAW_SPU_LEASE
+      if(raw_frame) {
+        if(!raw_frame->bound(cut,source,why))return false;
+        if(!raw_spu_lease::try_hold_raw_class(cut,expected,raw_frame->verifier(),raw_frame->raw(),why))return false;
+        raw_spu_lease::Snapshot observed;
+        if(!raw_frame->raw().snapshot(expected,observed,why))return false;
+        raw_globals=observed;
+        return raw_frame->check(why)&&held(expected,why);
+      }
+#else
+      (void)raw_frame;
+#endif
       why="raw_spu_cleanup: pre-IDM raw/isolated-SPU counter and slot writers lack a retained class lease";
       return false;
     }
+    }
     why="unknown lifecycle family";return false;
   };
-  return lifecycle_state::capture_individual(expected,containers,held,class_dependencies,output,error);
+  lifecycle_state::Individual result;
+  if(!lifecycle_state::capture_individual(expected,containers,held,class_dependencies,result,error))return false;
+  for(auto& row:result.families)if(row.family==lifecycle_state::Family::raw_spu_cleanup&&
+      row.outcome!=lifecycle_state::Outcome::unsupported) {
+    if(!raw_frame||!raw_globals||!raw_frame->bound(cut,source,error)||!raw_frame->check(error))return false;
+    // All SIX actual globals, under the same retained native class mutex.
+    // snapshot rejected inconsistent/nonzero values; never clamp or invent.
+    row.words.emplace_back("g_raw_spu_ctr",raw_globals->count);
+    for(size_t i=0;i<raw_globals->ids.size();++i)
+      row.words.emplace_back("g_raw_spu_id."+std::to_string(i),raw_globals->ids[i]);
+  }
+  if(!held(expected,error))return false;
+  output=std::move(result);error.clear();return true;
 }
 }

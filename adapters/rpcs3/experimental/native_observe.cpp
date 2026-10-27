@@ -170,6 +170,10 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
   // both the claimed census and provider calls, and outlives Root publication.
   reader_lock lifetimes(id_manager::g_mutex);
   std::optional<native_root::NativeIdentityCut> identity_cut;
+#ifdef EMUCAP_RPCS3_RAW_SPU_LEASE
+  // Nonmovable owner-local class lease: destroyed BEFORE cut/IDM/FXO Reader.
+  std::optional<native_lifecycle::NativeRawFrame> raw_frame;
+#endif
   if(enrolled_lifetime) {
     identity_cut.emplace(generation,result.capture_serial,fxo_reader,lifetimes);
     result.identity_origin=identity_cut->origin();
@@ -211,6 +215,10 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
     }
     result.exact_identity_complete=true;
   }
+#ifdef EMUCAP_RPCS3_RAW_SPU_LEASE
+  if(identity_cut)raw_frame.emplace(*identity_cut,result,frozen,
+      [&](std::string& why){return guard.actual(why);});
+#endif
   Hash ram;
   ram.text("rpcs3-full-allocated-vm-v1");
   auto flags = [](uint64_t address) { return vm::get_addr_flags(static_cast<u32>(address)); };
@@ -427,7 +435,11 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
       for(const auto& entry:container_refs)if(entry.first!=UINT32_MAX)
         lifecycle_refs.push_back({entry.second,entry.first});
       lifecycle_state::Individual lifecycle;
-      if(!native_lifecycle::capture(*identity_cut,result,frozen,lifecycle_refs,lifecycle,error))return false;
+      if(!native_lifecycle::capture(*identity_cut,result,frozen,lifecycle_refs,lifecycle,error
+#ifdef EMUCAP_RPCS3_RAW_SPU_LEASE
+          ,raw_frame?&*raw_frame:nullptr
+#endif
+          ))return false;
       result.lifecycle=std::move(lifecycle);
     }
     vm_globals::ResolveContainer resolve_container = [&](const lv2_memory_container* pointer) -> std::optional<uint32_t> {
@@ -593,10 +605,17 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
     result.device_error += error;
   }
   if (!frozen()) { error = "native observation invalidated by cancellation/resume"; return false; }
-  result.capture_complete=true;
+  native_lifecycle::NativeRawFrame* raw_publication=nullptr;
+#ifdef EMUCAP_RPCS3_RAW_SPU_LEASE
+  if(raw_frame) {
+    if(!raw_frame->complete(error))return false;
+    raw_publication=&*raw_frame;
+  } else
+#endif
+    result.capture_complete=true;
   native_root::Status root_status;
   if (!native_root::capture(generation,frozen,result,root_status,error,
-                           identity_cut?&*identity_cut:nullptr)) return false;
+                           identity_cut?&*identity_cut:nullptr,raw_publication)) return false;
   if(const char* test=std::getenv("EMUCAP_RPCS3_ROOT_PROVENANCE_TEST");
      test&&std::strcmp(test,"stale-generation-v1")==0) {
     if(!native_root::test_provenance_rejections(generation,frozen,result,
@@ -606,9 +625,17 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
     const auto position=native_scheduler::checkpoint();
     const auto path=std::string(directory)+"/root/generation-"+std::to_string(generation)+
       "-capture-"+std::to_string(result.capture_serial)+".json";
-    if(!native_root::write_trace(root_status,position.tick,position.actor,position.sequence,path,error))return false;
+    if(!native_root::write_trace(root_status,position.tick,position.actor,position.sequence,path,error,raw_publication))return false;
+  } else if(raw_publication&&!raw_publication->check(error)) {
+    // FINAL for owned-result publication when no diagnostic file requested.
+    return false;
   }
-  if(!frozen()){error="native observation invalidated during Root diagnostic publication";return false;}
+  if(raw_publication) {
+    // The last arbitrary callback was POSTserialize/PREpublication above.
+    // Only actual physical checks here; never invoke a stale callback AFTER
+    // the file was committed. Class mutex/cut still remain in this frame.
+    if(!raw_publication->actual(error))return false;
+  } else if(!frozen()){error="native observation invalidated during Root diagnostic publication";return false;}
   output = std::move(result);
   error.clear();
   return true;
