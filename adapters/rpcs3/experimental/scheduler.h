@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <optional>
 namespace emucap_rpcs3 {
 // Development-only contract. Not included by the active native bridge.
 class DeterministicScheduler {
@@ -248,6 +249,18 @@ public:
     if (!owned(source) || delegate_source_ != source || delegate_phase_ != 2 || !same_event(delegate_event_, event))
       return fail("invalid actual auxiliary device return");
     delegate_thread_ = {}; delegate_phase_ = 3; ++sequence_; return true;
+  }
+  struct ActualDelegate {
+    Id source;
+    DeviceEvent event;
+    uint64_t tick,sequence;
+  };
+  // Trusted, observational query of the REAL current physical delegate. Never
+  // reconstruct an event from the caller's expected native task descriptor.
+  std::optional<ActualDelegate> actual_device_delegate() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(cancelled_||delegate_phase_!=2||!owned(delegate_source_))return {};
+    return ActualDelegate{delegate_source_,delegate_event_,now_,sequence_};
   }
   bool advance_device_wait(Id source, bool& ready) {
     std::lock_guard<std::mutex> lock(mutex_);
