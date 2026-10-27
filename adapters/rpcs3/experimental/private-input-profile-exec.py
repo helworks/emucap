@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Freeze generation-owned input config; Native execution awaits source wiring.
+"""Freeze generation-owned input config; execute only an explicit compiled ABI.
 
 Run AFTER the static/HLE wrappers have prepared the original generated config.
-This module never edits that file, the SDK, a profile seal or a Native process.
+This module never edits that file, the SDK or a profile seal. Runtime receipts
+come from the actual Native selector/Creator/worker, not this preparer.
 """
 from pathlib import Path
 import argparse,hashlib,json,os,re,secrets,stat,sys
@@ -10,6 +11,9 @@ import argparse,hashlib,json,os,re,secrets,stat,sys
 PROFILE='digital-v1'
 LIMIT=1024*1024
 IO={'Keyboard':'"Null"','Mouse':'"Null"','Move':'"Null"','Mouse-based gyro enabled':'false'}
+# Virtual console identity: ASCII EMUCAP-INPUT-001, 16 nonzero bytes. Selected
+# in config_override before Guest birth; never substituted at capture/reseal.
+IDENTITY={'System Name':'RPCS3-EMUCAP','Console PSID':'0x454D554341502D494E5055542D303031'}
 INPUT={f'Player {i} Input':{'Handler':'Null','Device':'Null','Buddy Device':''} for i in range(1,8)}
 INPUT_BYTES=(json.dumps(INPUT,ensure_ascii=False,indent=2)+'\n').encode()
 IO_BYTES=(json.dumps({'Keyboard':'Null','Mouse':'Null','Move':'Null','Mouse-based gyro enabled':False},indent=2)+'\n').encode()
@@ -63,7 +67,7 @@ def _read_at(rootfd,relative):
         finally:os.close(fd)
     finally:os.close(parent)
 
-def _select_main(raw):
+def _select_io(raw):
     text=raw.decode('utf-8')
     if not text.endswith('\n') or any(c in text for c in ('\0','\r','\t')):
         raise ValueError('unsupported generated YAML bytes')
@@ -92,6 +96,21 @@ def _select_main(raw):
         key,value=match.groups();seen.add(key)
         if key in IO and value!=IO[key]:raise ValueError('divergent private IO field '+key)
     additions=''.join(f'  {key}: {value}\n' for key,value in IO.items() if key not in seen)
+    return ''.join(lines[:end]).encode()+additions.encode()+''.join(lines[end:]).encode()
+
+def _select_main(raw):
+    selected=_select_io(raw);lines=selected.decode('utf-8').splitlines(keepends=True)
+    if 'System:\n' not in lines:
+        return selected+('System:\n'+''.join(f'  {key}: {value}\n' for key,value in IDENTITY.items())).encode()
+    start=lines.index('System:\n');end=next((i for i in range(start+1,len(lines))
+        if lines[i].strip() and not lines[i].startswith((' ','#'))),len(lines));seen=set()
+    for line in lines[start+1:end]:
+        for key,expected in IDENTITY.items():
+            if line.startswith('  '+key+':'):
+                if key in seen or line!='  '+key+': '+expected+'\n':
+                    raise ValueError('divergent explicit virtual identity '+key)
+                seen.add(key)
+    additions=''.join(f'  {key}: {value}\n' for key,value in IDENTITY.items() if key not in seen)
     return ''.join(lines[:end]).encode()+additions.encode()+''.join(lines[end:]).encode()
 
 def prepare(argv,generation):
@@ -170,11 +189,42 @@ def verify(bundle):
         return manifest
     finally:os.close(fd)
 
-def execute(bundle,executable):
-    verify(bundle)
-    raise RuntimeError('private pre-seal Native selector not wired; execution unavailable')
+def execute(bundle,executable,expected_sha=None,binding=None,binding_sha=None):
+    manifest=verify(bundle)
+    if not expected_sha or not binding or not binding_sha:
+        raise RuntimeError('private pre-seal Native selector not wired to an explicit compiler receipt; execution unavailable')
+    path=Path(binding).absolute();_,proof_fd=_directory(path.parent)
+    try:proof_raw=_read_at(proof_fd,path.name)
+    finally:os.close(proof_fd)
+    proof=json.loads(proof_raw,object_pairs_hook=_unique)
+    if (digest(proof_raw)!=binding_sha or proof.get('schema')!=1 or proof.get('private_input') is not True or
+        proof.get('sdk_only') is not False or proof.get('admission_supported') is not False or
+        proof.get('runtime_abi')!='emucap-private-input-before-backup-v1' or proof.get('binary_sha256')!=expected_sha):
+        raise ValueError('missing/divergent compiled private input binding')
+    executable=Path(executable).absolute()
+    fd=os.open(executable,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or not info.st_mode&0o111:
+            raise ValueError('Native executable is not a private executable regular file')
+        with os.fdopen(os.dup(fd),'rb') as stream:actual=hashlib.file_digest(stream,'sha256').hexdigest()
+        if actual!=expected_sha:raise ValueError('Native executable differs from compiled binding')
+        os.lseek(fd,0,os.SEEK_SET)
+        environment=dict(os.environ,EMUCAP_RPCS3_PRIVATE_INPUT=PROFILE,
+            EMUCAP_RPCS3_PRIVATE_INPUT_MANIFEST=str(Path(bundle).absolute()/'manifest.json'))
+        # Execute the verified open object, avoiding a path replacement between
+        # hashing and exec. Linux Native is the selected runtime target.
+        if os.execve not in os.supports_fd:raise RuntimeError('verified fd execution unsupported on this host')
+        os.execve(fd,[str(executable),*manifest['argv']],environment)
+    finally:os.close(fd)
 
 if __name__=='__main__':
+    if len(sys.argv)>1 and sys.argv[1] not in ('prepare','verify'):
+        staged=prepare(sys.argv[1:],os.environ['EMUCAP_GENERATION_HOME'])
+        execute(staged['bundle'],os.environ['EMUCAP_RPCS3_PRIVATE_INPUT_NATIVE_EXE'],
+            os.environ['EMUCAP_RPCS3_PRIVATE_INPUT_NATIVE_SHA256'],
+            os.environ['EMUCAP_RPCS3_PRIVATE_INPUT_BINDING'],os.environ['EMUCAP_RPCS3_PRIVATE_INPUT_BINDING_SHA256'])
+        raise SystemExit('Native fd exec unexpectedly returned')
     parser=argparse.ArgumentParser();parser.add_argument('mode',choices=('prepare','verify'))
     parser.add_argument('path',type=Path);parser.add_argument('native_argv',nargs=argparse.REMAINDER)
     args=parser.parse_args()
