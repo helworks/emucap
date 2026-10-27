@@ -147,16 +147,50 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
   result.capture_generation=generation;
   result.capture_serial=++capture_serial;
   if(!result.capture_serial){error="native observation serial overflow";return false;}
+  // Native reader_lock cannot be unlocked/moved by this frame. It precedes
+  // both the claimed census and provider calls, and outlives Root publication.
+  reader_lock lifetimes(id_manager::g_mutex);
+  std::optional<native_root::NativeIdentityCut> identity_cut;
+  if(enrolled_lifetime) {
+    identity_cut.emplace(generation,result.capture_serial,fxo_reader,lifetimes);
+    result.identity_origin=identity_cut->origin();
+  } else result.exact_identity_error="exact identities require a local enrolled FXO Reader";
+  std::vector<diagnostic_identity::Entry> diagnostic_entries;
+  std::vector<uint64_t> diagnostic_indices;
   // Diagnostic inventory only: no unknown FXO object is dereferenced, serialized
   // or treated as covered. Every emitted name comes from static native typeinfo.
   if (g_fxo->is_init()) {
     for (const auto& entry : *g_fxo) {
       const std::string name(entry.first.name);
+      const auto raw_index=result.raw_fxo_types.size();
+      result.raw_fxo_types.push_back(name);
       result.fxo_types.push_back(name);
+      if(name=="logged_t") {
+        diagnostic_entries.push_back({entry.first.name,&entry.first,entry.first.destroy,entry.second});
+        diagnostic_indices.push_back(raw_index);
+      }
       if (name.find("id_manager::id_map<") != std::string::npos) result.id_map_types.push_back(name);
     }
     std::sort(result.fxo_types.begin(), result.fxo_types.end());
     std::sort(result.id_map_types.begin(), result.id_map_types.end());
+  }
+  if(identity_cut) {
+    diagnostic_identity::Identification identified;
+    if(!native_root::identify_at_cut(diagnostic_entries,*identity_cut,result.identity_origin,
+                                    frozen,identified,error))return false;
+    if(identified.entry_families.size()!=diagnostic_indices.size()) {
+      error="exact identity provider changed raw entry cardinality";return false;
+    }
+    for(size_t i=0;i<diagnostic_indices.size();++i) {
+      const auto& family=identified.entry_families[i];
+      const auto receipt=std::find_if(identified.receipts.begin(),identified.receipts.end(),
+                                    [&](const auto& r){return r.family==family&&r.present;});
+      if(receipt==identified.receipts.end()) {
+        error="exact initialized identity has no present receipt";return false;
+      }
+      result.exact_identities.push_back({diagnostic_indices[i],receipt->size,receipt->alignment,family});
+    }
+    result.exact_identity_complete=true;
   }
   Hash ram;
   ram.text("rpcs3-full-allocated-vm-v1");
@@ -177,7 +211,6 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
   result.ram = ram.value;
 
   // One read lock pins every collected native object/reference for this boundary.
-  reader_lock lifetimes(id_manager::g_mutex);
   std::vector<cpu::State> cpus;
   kernel::References refs;
   bool refs_ok = true;
@@ -533,7 +566,8 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
   if (!frozen()) { error = "native observation invalidated by cancellation/resume"; return false; }
   result.capture_complete=true;
   native_root::Status root_status;
-  if (!native_root::capture(generation,frozen,result,root_status,error)) return false;
+  if (!native_root::capture(generation,frozen,result,root_status,error,
+                           identity_cut?&*identity_cut:nullptr)) return false;
   if(const char* test=std::getenv("EMUCAP_RPCS3_ROOT_PROVENANCE_TEST");
      test&&std::strcmp(test,"stale-generation-v1")==0) {
     if(!native_root::test_provenance_rejections(generation,frozen,result,

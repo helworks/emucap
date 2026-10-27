@@ -8,11 +8,25 @@
 #include <utility>
 #include <vector>
 namespace emucap_rpcs3::observe {
+struct IdentityOrigin {
+  uint64_t generation=0,serial=0;
+  const void* reader=nullptr;
+  const void* idm_lock=nullptr;
+}; // Internal provenance only; addresses NEVER serialized/hashed.
 struct Partial {
   // Observation provenance only. Never part of a Guest semantic digest or
   // replay witness; observation counts may differ across processes/callers.
   uint64_t capture_generation=0, capture_serial=0;
   bool capture_complete=false;
+  IdentityOrigin identity_origin;
+  struct ExactIdentity {
+    uint64_t raw_index=0,size=0,alignment=0;
+    std::string family;
+  };
+  bool exact_identity_complete=false;
+  std::string exact_identity_error;
+  std::vector<ExactIdentity> exact_identities;
+  std::vector<std::string> raw_fxo_types;
   struct ProjectionStatus {std::string family,status,reason;uint64_t words=0;};
   std::optional<uint64_t> ram, cpu, rsx_bank_subset, rsx_device_subset, kernel_subset, audio_subset;
   uint64_t allocated_pages = 0, cpu_count = 0, known_kernel_objects = 0;

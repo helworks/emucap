@@ -12,13 +12,14 @@ import hashlib
 
 root = Path('/home/helena/dev/helworks-emu')
 adapter = root / 'emucap/adapters/rpcs3'
-build = adapter / 'work/rpcs3/build-emucap'
+native_sdk = (adapter / 'work/rpcs3').resolve()
+build = (native_sdk / 'build-emucap')
 commands = json.loads((build / 'compile_commands.json').read_text())
-subprocess.run(['bash', str(adapter / 'tests/test-scheduler.sh')], check=True)
-subprocess.run(['bash', str(adapter / 'tests/test-boundary.sh')], check=True)
-subprocess.run(['bash', str(adapter / 'tests/test-dispatch.sh')], check=True)
-subprocess.run(['bash', str(adapter / 'tests/test-scheduler-device.sh')], check=True)
-subprocess.run(['bash', str(adapter / 'tests/test-scheduler-delegate.sh')], check=True)
+identity_sdk = '--identity-sdk' in sys.argv
+assert not identity_sdk or '--link' not in sys.argv, 'identity SDK mode cannot link/run Native'
+if not identity_sdk:
+    for test in ('scheduler','boundary','dispatch','scheduler-device','scheduler-delegate'):
+        subprocess.run(['bash',str(adapter/f'tests/test-{test}.sh')],check=True)
 cache = adapter / 'work/scheduler/objects'
 cache.mkdir(parents=True, exist_ok=True)
 header_hashes = {}
@@ -53,7 +54,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         if rel.startswith('rpcs3/Emu/emucap/'):
             dst.write_bytes((adapter / 'host' / Path(rel).name).read_bytes())
         else:
-            dst.write_bytes(subprocess.check_output(['git', '-C', str(adapter / 'work/rpcs3'),
+            dst.write_bytes(subprocess.check_output(['git', '-C', str(native_sdk),
                                                    'show', '2d103407f8715a4feff64012bd2d195878965822:' + rel]))
     # Layer the independently reviewed baseline (including Galileo's zombie
     # wait) in temporary files; the active cached native inputs are never reset.
@@ -64,42 +65,47 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     for header in overlay.rglob('*.h'):
         if header.name != 'RSXThread.h': header.unlink()
     subprocess.run(['python3', str(adapter / 'experimental/apply-device-hooks.py'),
-                    str(adapter / 'work/rpcs3'), str(overlay / 'rpcs3')], check=True)
+                    str(native_sdk), str(overlay / 'rpcs3')], check=True)
     subprocess.run(['python3', str(adapter / 'experimental/apply-ppu-state-hooks.py'),
-                    str(adapter / 'work/rpcs3'), str(overlay)], check=True)
+                    str(native_sdk), str(overlay)], check=True)
     # Foreign typed readers are emitted in their original defining TUs; do not
     # change native typeinfo layout or reinterpret unrelated map containers.
     subprocess.run(['python3', str(adapter / 'experimental/apply-foreign-idm-hooks.py'),
-                    str(adapter / 'work/rpcs3'), str(overlay / 'rpcs3')], check=True)
+                    str(native_sdk), str(overlay / 'rpcs3')], check=True)
     foreign = json.loads((overlay / 'rpcs3/foreign-idm-manifest.json').read_text())
+    # Register the TWO actual local-type providers in their defining Native
+    # TUs. Root invokes the guarded identity API; never aggregate identify().
+    subprocess.run(['python3',str(adapter/'experimental/apply-diagnostic-identity-hooks.py'),
+                    str(native_sdk),str(overlay/'rpcs3')],check=True)
+    diagnostic_units=json.loads((overlay/'rpcs3/diagnostic-identity-manifest.json').read_text())
     for helper in ('vm-globals', 'sysutil', 'bgm-state', 'spu-group-state'):
         subprocess.run(['python3', str(adapter / ('experimental/apply-' + helper + '-hooks.py')),
-                        str(adapter / 'work/rpcs3'), str(overlay / 'rpcs3')], check=True)
+                        str(native_sdk), str(overlay / 'rpcs3')], check=True)
     subprocess.run(['python3', str(adapter / 'experimental/apply-audio-device-hooks.py'),
-                    str(adapter / 'work/rpcs3'), str(overlay / 'rpcs3')], check=True)
+                    str(native_sdk), str(overlay / 'rpcs3')], check=True)
     subprocess.run(['python3', str(adapter / 'experimental/apply-rsxaudio-hooks.py'),
-                    str(adapter / 'work/rpcs3'), str(overlay)], check=True)
-    for original in (adapter / 'work/rpcs3/Utilities').rglob('*'):
+                    str(native_sdk), str(overlay)], check=True)
+    for original in ((native_sdk / 'Utilities')).rglob('*'):
         if original.suffix not in ('.h', '.hpp', '.inl', '.inc', '.glsl'): continue
-        destination = overlay / original.relative_to(adapter / 'work/rpcs3')
+        destination = overlay / original.relative_to(native_sdk)
         if not destination.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original, destination)
     # Native Loader/../../Utilities and CPU/../Cell relative paths cross these
     # subtrees. Keep one physical header identity for the complete native header
     # closure; libraries/build inputs remain read-only and are never rebuilt.
-    for original in (adapter / 'work/rpcs3/rpcs3').rglob('*'):
+    for original in ((native_sdk / 'rpcs3')).rglob('*'):
         if original.suffix not in ('.h', '.hpp', '.inl', '.inc', '.glsl'): continue
-        destination = overlay / original.relative_to(adapter / 'work/rpcs3')
+        destination = overlay / original.relative_to(native_sdk)
         if not destination.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original, destination)
     # RSX source TUs also include Core/../RSXThread.h and similar relative
     # parents. Complete this header subtree so those routes cannot re-enter the
     # original physical headers beside our patched pragma-once definitions.
-    for original in (adapter / 'work/rpcs3/rpcs3/Emu/RSX').rglob('*'):
+    for original in ((native_sdk / 'rpcs3/Emu/RSX')).rglob('*'):
         if original.suffix not in ('.h', '.hpp', '.inl', '.inc', '.glsl'): continue
-        destination = overlay / 'rpcs3' / original.relative_to(adapter / 'work/rpcs3/rpcs3')
+        destination = overlay / 'rpcs3' / original.relative_to((native_sdk / 'rpcs3'))
         if not destination.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original, destination)
@@ -125,10 +131,10 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         # files into our whole-native tree without replacing any prior edits.
         idle_overlay=overlay/'spu-idle-source'
         subprocess.run(['python3',str(adapter/'experimental/apply-spu-compiler-idle-hooks.py'),
-                        str(adapter/'work/rpcs3'),str(idle_overlay)],check=True)
+                        str(native_sdk),str(idle_overlay)],check=True)
         idle_manifest=json.loads((idle_overlay/'spu-compiler-idle-manifest.json').read_text())
         for item in idle_manifest['files']:
-            original=Path(item['original']);destination=overlay/original.relative_to(adapter/'work/rpcs3')
+            original=Path(item['original']);destination=overlay/original.relative_to(native_sdk)
             if destination.exists() and destination.read_bytes()!=original.read_bytes():
                 raise RuntimeError('SPU idle overlay would replace a previous native edit: '+str(destination))
             destination.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(item['overlay'],destination)
@@ -138,7 +144,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             ('ppu-interpreter-state',overlay),('spu-interpreter-state',overlay),
             ('jit-idle',overlay),('cpu-limits',overlay/'rpcs3'),('static-profile',overlay)):
             subprocess.run(['python3',str(adapter/f'experimental/apply-{helper}-hooks.py'),
-                            str(adapter/'work/rpcs3'),str(destination)],check=True)
+                            str(native_sdk),str(destination)],check=True)
         subprocess.run(['python3',str(adapter/'experimental/apply-static-worker-hooks.py'),str(overlay)],check=True)
         if own_fields:
             for helper,destination in (
@@ -147,28 +153,28 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 ('usio-state',overlay/'rpcs3'),('small-metadata',overlay/'rpcs3'),
                 ('service-counters',overlay)):
                 subprocess.run(['python3',str(adapter/f'experimental/apply-{helper}-hooks.py'),
-                                str(adapter/'work/rpcs3'),str(destination)],check=True)
+                                str(native_sdk),str(destination)],check=True)
             subprocess.run(['python3',str(adapter/'experimental/apply-native-service-bindings.py'),str(overlay)],check=True)
     if hle_commands:
         # Preserve prior composed headers/EOF readers. Every source which can
         # call a PPU command method is recompiled below, including ThinLTO roots.
         gcm=overlay/'rpcs3/Emu/Cell/Modules/cellGcmSys.cpp'
         gcm.parent.mkdir(parents=True,exist_ok=True)
-        if not gcm.exists():gcm.write_bytes(subprocess.check_output(['git','-C',str(adapter/'work/rpcs3'),'show','HEAD:rpcs3/Emu/Cell/Modules/cellGcmSys.cpp']))
+        if not gcm.exists():gcm.write_bytes(subprocess.check_output(['git','-C',str(native_sdk),'show','HEAD:rpcs3/Emu/Cell/Modules/cellGcmSys.cpp']))
         subprocess.run(['python3',str(adapter/'experimental/apply-hle-command-hooks.py'),str(overlay)],check=True)
     if rsx_turns:
         for relative in ('rpcs3/Emu/RSX/RSXFIFO.cpp','rpcs3/Emu/RSX/NV47/HW/nv406e.cpp'):
             dst=overlay/relative
             if not dst.exists():
                 dst.parent.mkdir(parents=True,exist_ok=True)
-                dst.write_bytes(subprocess.check_output(['git','-C',str(adapter/'work/rpcs3'),'show','HEAD:'+relative]))
+                dst.write_bytes(subprocess.check_output(['git','-C',str(native_sdk),'show','HEAD:'+relative]))
         subprocess.run(['python3',str(adapter/'experimental/apply-fifo-state-hooks.py'),
-                        str(adapter/'work/rpcs3'),str(overlay)],check=True)
+                        str(native_sdk),str(overlay)],check=True)
         subprocess.run(['python3',str(adapter/'experimental/apply-rsx-turn-hooks.py'),str(overlay)],check=True)
     fxo_manifest = None
     if fxo_lifetime:
         subprocess.run(['python3',str(adapter/'experimental/apply-fxo-lifetime-hooks.py'),
-                        str(adapter/'work/rpcs3'),str(overlay)],check=True)
+                        str(native_sdk),str(overlay)],check=True)
         fxo_manifest=json.loads((overlay/'fxo-lifetime-manifest.json').read_text())
         assert not fxo_manifest['complete_hook_coverage'], 'lifecycle diagnostics cannot invent provider coverage'
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
@@ -177,6 +183,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     pairs += [(adapter / 'experimental/native_root.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/admission_observer.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'host/emucap_rpcs3_diagnostic_identity.cpp', '/emucap/emucap_rpcs3.cpp')]
+    for unit in diagnostic_units['units']:
+        pairs.append((Path(unit['overlay']),'/'+str(Path(unit['original']).relative_to((native_sdk / 'rpcs3')))))
     pairs += [(adapter / 'experimental/native_fxo_lifetime.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/fxo_lifecycle_gate.cpp', '/emucap/emucap_rpcs3.cpp')]
     if fxo_manifest:
@@ -203,7 +211,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     pairs += [(adapter / 'host/emucap_rpcs3_foreign_idm.cpp', '/emucap/emucap_rpcs3.cpp')]
     for unit in foreign['units']:
         original = Path(unit['original'])
-        pairs.append((Path(unit['overlay']), '/' + str(original.relative_to(adapter / 'work/rpcs3/rpcs3'))))
+        pairs.append((Path(unit['overlay']), '/' + str(original.relative_to((native_sdk / 'rpcs3')))))
     pairs += [(adapter / 'host/emucap_rpcs3_device.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(root / 'emucap/adapters/_common/emucap_producer.cpp', '/emucap/emucap_producer.cpp')]
     if static_profile:
@@ -233,15 +241,15 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                'Cell/lv2/sys_ppu_thread.cpp','Cell/lv2/sys_interrupt.cpp','Cell/Modules/cellFs.cpp',
                'Cell/Modules/cellVdec.cpp','Cell/Modules/cellGcmSys.cpp']
         actual=set()
-        for src in (adapter/'work/rpcs3/rpcs3').rglob('*.cpp'):
+        for src in ((native_sdk / 'rpcs3')).rglob('*.cpp'):
             import re
-            if re.search(r'\bcmd_(?:push|list|pop|wait|get)\b',src.read_text(errors='replace')):actual.add(str(src.relative_to(adapter/'work/rpcs3/rpcs3/Emu')))
+            if re.search(r'\bcmd_(?:push|list|pop|wait|get)\b',src.read_text(errors='replace')):actual.add(str(src.relative_to((native_sdk / 'rpcs3/Emu'))))
         assert actual==set(roots)-{'Cell/Modules/cellGcmSys.cpp'},('native command caller coverage changed',actual)
         for rel in roots:
             src=overlay/'rpcs3/Emu'/rel
             if not src.exists():
                 src.parent.mkdir(parents=True,exist_ok=True)
-                src.write_bytes(subprocess.check_output(['git','-C',str(adapter/'work/rpcs3'),'show','HEAD:rpcs3/Emu/'+rel]))
+                src.write_bytes(subprocess.check_output(['git','-C',str(native_sdk),'show','HEAD:rpcs3/Emu/'+rel]))
             pairs.append((src,'/Emu/'+rel))
         (overlay/'hle-command-roots.json').write_text(json.dumps({'recompiled_callers':roots,'out_of_line_definitions':'Cell/PPUThread.cpp'},indent=2))
     # Fingerprint every generated header and its overlay generator. No runtime
@@ -265,7 +273,11 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         seen_sources[key]=suffix;unique_pairs.append((source,suffix))
     pairs=unique_pairs
     objects = []
+    sdk_checked=[]
     for index, (source, suffix) in enumerate(pairs):
+        if identity_sdk and source.name not in ('native_observe.cpp','native_root.cpp',
+            'emucap_rpcs3_diagnostic_identity.cpp','cellNetCtl.cpp','nv4097.cpp'):
+            continue
         entry = next(row for row in commands if row['file'].endswith(suffix))
         args = shlex.split(entry['command'])
         output = cache / (source.name + '.o')
@@ -281,14 +293,14 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             old = json.loads(metadata.read_text())
             reuse = old['signature'] == signature and all(Path(p).exists() and digest(Path(p)) == h for p, h in old['headers'].items())
             reuse = reuse and all(generated.get(p) == h for p, h in old.get('overlay_headers', {}).items())
-        if reuse:
+        if reuse and not identity_sdk:
             print('reuse isolated', source.name, flush=True)
             objects.append(str(output))
             continue
         for i, arg in enumerate(args):
-            if arg == '-o': args[i + 1] = str(output)
+            if arg == '-o': args[i + 1] = str(overlay/(source.name+'.syntax.o')) if identity_sdk else str(output)
             elif arg == '-c': args[i + 1] = str(source)
-        native_root = adapter / 'work/rpcs3'
+        native_root = native_sdk
         original_parent = Path(entry['file']).parent
         private_quotes = [headers]
         if original_parent.is_relative_to(native_root):
@@ -301,17 +313,21 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                       for part in ('-iquote', str(directory))]
         args[1:1] = ['-I' + str(overlay), '-I' + str(overlay / 'rpcs3'), '-I' + str(adapter / 'experimental'),
                      '-I' + str(adapter / 'host'),
-                     '-I' + str(adapter / 'work/rpcs3/rpcs3/Emu/RSX'),
-                     '-I' + str(adapter / 'work/rpcs3/rpcs3/Emu/RSX/NV47/FW'),
+                     '-I' + str((native_sdk / 'rpcs3/Emu/RSX')),
+                     '-I' + str((native_sdk / 'rpcs3/Emu/RSX/NV47/FW')),
                      *quote_args, '-iquote', str(original_parent)]
         dependencies = output.with_suffix('.d')
-        args[1:1] = ['-MD', '-MF', str(dependencies)]
+        if not identity_sdk: args[1:1] = ['-MD', '-MF', str(dependencies)]
         if diagnostic_flag: args.insert(1, '-DEMUCAP_RPCS3_DIAGNOSTIC_TRACE=1')
         if static_flag: args.insert(1, '-DEMUCAP_RPCS3_STATIC_PROFILE=1')
         if own_flag: args.insert(1, '-DEMUCAP_RPCS3_OWN_FIELDS=1')
         if fxo_flag: args.insert(1, '-DEMUCAP_RPCS3_FXO_LIFETIME_HOOKS=1')
-        print('compile isolated', source.name, flush=True)
+        if identity_sdk: args[1:1]=['-fsyntax-only','-O0','-fno-lto']
+        print('SDK syntax' if identity_sdk else 'compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
+        if identity_sdk:
+            sdk_checked.append(source.name)
+            continue
         assert output.stat().st_size > 0
         headers_used = {}
         overlays_used = {}
@@ -416,4 +432,10 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 {'passed': True, 'tags': vblank_tags, 'executable_sha256': first['executable_sha256'],
                  'events': first['vblank_events'], 'clock': first['vblank_logical_rate']}, indent=2))
             print('actual native RSX VBlank 60Hz events/driver timestamps identical across fresh processes', flush=True)
-print('native scheduler and', len(inputs), 'patched inputs compiled; active inputs/objects untouched')
+if identity_sdk:
+    assert set(sdk_checked)=={'native_observe.cpp','native_root.cpp',
+        'emucap_rpcs3_diagnostic_identity.cpp','cellNetCtl.cpp','nv4097.cpp'}
+    print('identity SDK syntax PASS:',','.join(sdk_checked),
+          '; no Native link/run or cached object/dependency writes')
+else:
+    print('native scheduler and', len(inputs), 'patched inputs compiled; active inputs/objects untouched')

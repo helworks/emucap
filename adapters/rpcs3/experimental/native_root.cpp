@@ -13,14 +13,55 @@
 
 namespace emucap_rpcs3::native_root {
 bool capture(uint64_t generation,const std::function<bool()>& frozen,
-             const observe::Partial& captured,Status& output,std::string& error) {
+             const observe::Partial& captured,Status& output,std::string& error,
+             const NativeIdentityCut* cut) {
   output={};
   if(!generation||!captured.capture_complete||!captured.capture_serial||
      captured.capture_generation!=generation) {
     error="Native Root capture provenance is incomplete or belongs to another generation";
     return false;
   }
-  observation_guard::Guard<&::rsx::get_current_renderer> guard(generation,frozen);
+  if(cut&&!captured.exact_identity_complete) {
+    error="exact diagnostic capture provenance incomplete for retained cut";return false;
+  }
+  if(captured.exact_identity_complete&&(!cut||!validate_exact_origin(generation,captured,*cut,error))) {
+    if(!cut)error="exact identity receipts require their current retained capture cut";
+    return false;
+  }
+  // EMUCAP_ROOT_RETAINED_BEGIN
+  const bool expected_exact=captured.exact_identity_complete;
+  const auto expected_generation=captured.capture_generation;
+  const auto expected_serial=captured.capture_serial;
+  const auto expected_origin=captured.identity_origin;
+  const auto same_capture=[&] {
+    const auto& origin=captured.identity_origin;
+    if(!captured.capture_complete||captured.capture_generation!=expected_generation||
+       expected_generation!=generation||captured.capture_serial!=expected_serial||
+       captured.exact_identity_complete!=expected_exact||
+       origin.generation!=expected_origin.generation||origin.serial!=expected_origin.serial||
+       origin.reader!=expected_origin.reader||origin.idm_lock!=expected_origin.idm_lock) {
+      error="Native Root capture provenance changed during callback";return false;
+    }
+    return !expected_exact||(cut&&validate_exact_origin(generation,captured,*cut,error));
+  };
+  const auto retained=[&] {
+    if(!same_capture())return false;
+    bool accepted=false;
+#if defined(__cpp_exceptions)
+    try {
+#endif
+      if(frozen)accepted=frozen();
+#if defined(__cpp_exceptions)
+    }catch(...) {
+      (void)same_capture();error="Native Root retained callback threw";return false;
+    }
+#endif
+    const bool still_retained=same_capture();
+    if(!accepted&&still_retained)error="Native Root retained callback rejected";
+    return accepted&&still_retained;
+  };
+  // EMUCAP_ROOT_RETAINED_END
+  observation_guard::Guard<&::rsx::get_current_renderer> guard(generation,retained);
   if(!guard.check(error))return false;
   Status result;result.generation=captured.capture_generation;
   result.capture_serial=captured.capture_serial;result.attempted=true;
@@ -39,11 +80,37 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   if(!measured(captured.own_fields_status)||!measured(captured.service_status)) {
     error="duplicate actual typed Root capture receipt";return false;
   }
+  std::map<uint64_t,const observe::Partial::ExactIdentity*> exact;
+  if(captured.exact_identity_complete) {
+    for(const auto& identity:captured.exact_identities) {
+      if(identity.raw_index>=captured.raw_fxo_types.size()||
+         captured.raw_fxo_types[identity.raw_index]!="logged_t"||
+         !identity.size||!identity.alignment||
+         fxo_admission::classify(identity.family).kind!=fxo_admission::Kind::typed_diagnostic||
+         !exact.emplace(identity.raw_index,&identity).second||
+         !typed.emplace(identity.family,3).second) {
+        error="duplicate or contradictory exact diagnostic Root receipt";return false;
+      }
+      proofs.push_back({identity.family,captured.capture_generation,3,true});
+    }
+    result.exact_identity_diagnostics=true;
+  }
   result.typed_count=proofs.size();
-  result.raw_count=captured.fxo_types.size();
-  for(const auto& name:captured.fxo_types) {
+  const auto& raw=captured.raw_fxo_types.empty()?captured.fxo_types:captured.raw_fxo_types;
+  auto sorted_raw=raw;std::sort(sorted_raw.begin(),sorted_raw.end());
+  if(sorted_raw!=captured.fxo_types) {
+    error="raw FXO census changed names/cardinality during identity recognition";return false;
+  }
+  result.raw_count=raw.size();
+  for(size_t index=0;index<raw.size();++index) {
+    const auto found_identity=exact.find(index);
+    const std::string& name=found_identity==exact.end()?raw[index]:found_identity->second->family;
+    if(captured.exact_identity_complete&&raw[index]=="logged_t"&&found_identity==exact.end()) {
+      error="raw diagnostic FXO entry has no exact identity";return false;
+    }
     const auto rule=fxo_admission::classify(name);
-    Family row;row.name=name;row.generation=captured.capture_generation;
+    Family row;row.name=name;row.raw_name=raw[index];row.raw_index=index;
+    row.generation=captured.capture_generation;
     const auto found=typed.find(name);
     if(found!=typed.end()){row.typed_capture=true;row.words=found->second;}
     switch(rule.kind) {
@@ -53,7 +120,9 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
       break;
     case fxo_admission::Kind::host_diagnostic:row.category="host_diagnostic";break;
     case fxo_admission::Kind::typed_diagnostic:
-      row.category="typed_diagnostic";row.reason="exact native descriptor receipt not wired";break;
+      row.category="typed_diagnostic";
+      if(!row.typed_capture)row.reason="exact native descriptor receipt not wired";
+      break;
     case fxo_admission::Kind::guest_state:
       row.category="guest_state";row.reason="guest state lacks reviewed complete projection";break;
     case fxo_admission::Kind::unreviewed:
@@ -66,8 +135,8 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   }
   result.missing_contracts={
     "global Native Root writer exclusion is not established by CPU/HLE/RSX pause",
-    "retained FXO lifecycle/nonempty-created-entry lease is not installed",
-    "strict admission diagnostic descriptor providers are not wired",
+    "complete FXO lifecycle emitter/alias/callback coverage remains uncertified",
+    "strict admission global cut/provider wiring remains unavailable",
     "kernel and device witnesses remain incomplete; partial digests cannot substitute"
   };
   // Actual coordinator/generation are supplied, but no invented lease bits.
@@ -103,12 +172,15 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
   root.set("raw_count",Json(static_cast<unsigned long long>(status.raw_count)));
   root.set("typed_count",Json(static_cast<unsigned long long>(status.typed_count)));
   root.set("raw_metadata_only",Json(true));root.set("canonical_admission_census",Json(false));
+  root.set("exact_identity_diagnostics",Json(status.exact_identity_diagnostics));
   root.set("missing_contracts",Json::strings(status.missing_contracts));
   root.set("verified_provenance_negatives",Json::strings(status.verified_provenance_negatives));
   root.set("admission_error",Json(status.admission_error));
   Json families=Json::array();
   for(const auto& family:status.families) {
     Json row=Json::object();row.set("family",Json(family.name));row.set("category",Json(family.category));
+    row.set("raw_family",Json(family.raw_name));
+    row.set("raw_index",Json(static_cast<unsigned long long>(family.raw_index)));
     row.set("reason",Json(family.reason));row.set("generation",Json(static_cast<unsigned long long>(family.generation)));
     row.set("words",Json(static_cast<unsigned long long>(family.words)));row.set("typed_capture",Json(family.typed_capture));
     families.push(std::move(row));
