@@ -9,6 +9,7 @@
 #include <vector>
 namespace emucap_rpcs3::observe {
 struct Partial {
+  struct ProjectionStatus {std::string family,status,reason;uint64_t words=0;};
   std::optional<uint64_t> ram, cpu, rsx_bank_subset, rsx_device_subset, kernel_subset, audio_subset;
   uint64_t allocated_pages = 0, cpu_count = 0, known_kernel_objects = 0;
   uint64_t shared_backing_bytes = 0, shared_backing_count = 0, container_count = 0;
@@ -18,6 +19,9 @@ struct Partial {
   uint64_t foreign_idm_words_count = 0;
   uint64_t timer_worker_words_count = 0;
   uint64_t runtime_words_count = 0;
+  uint64_t own_fields_words_count = 0, service_words_count = 0;
+  bool own_fields_attempted = false, own_fields_complete = false;
+  std::vector<ProjectionStatus> own_fields_status, service_status;
   uint64_t main_module_words_count = 0, npdrm_words_count = 0;
   uint64_t pagefault_words_count = 0, bgm_words_count = 0, spu_group_words_count = 0;
   uint64_t dispatch_words_count = 0, prx_names_words_count = 0;

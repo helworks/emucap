@@ -12,9 +12,14 @@
 #include "native_ipc.h"
 #include "native_audio.h"
 #include "native_timers.h"
+#include "emucap_rpcs3_observation_guard.h"
 #ifdef EMUCAP_RPCS3_STATIC_PROFILE
 #include "native_runtime.h"
 #include "native_profile.h"
+#endif
+#ifdef EMUCAP_RPCS3_OWN_FIELDS
+#include "native_services.h"
+#include "native_own_fields.h"
 #endif
 #include "emucap_rpcs3_vm_globals.h"
 #include "emucap_rpcs3_sysutil.h"
@@ -77,6 +82,17 @@ bool write_trace(const Partial& state, uint64_t tick, uint64_t actor, uint64_t s
   metadata.set("error", Json(state.coverage_error));
   metadata.set("fxo_types", Json::strings(state.fxo_types));
   metadata.set("id_map_types", Json::strings(state.id_map_types));
+  metadata.set("own_fields_attempted",Json(state.own_fields_attempted));
+  metadata.set("own_fields_complete",Json(state.own_fields_complete));
+  auto statuses=[](const auto& values){
+    Json array=Json::array();
+    for(const auto& value:values){Json row=Json::object();row.set("family",Json(value.family));
+      row.set("status",Json(value.status));row.set("reason",Json(value.reason));
+      row.set("words",Json(static_cast<unsigned long long>(value.words)));array.push(std::move(row));}
+    return array;
+  };
+  metadata.set("own_fields_status",statuses(state.own_fields_status));
+  metadata.set("service_status",statuses(state.service_status));
   std::string header = metadata.dump();
   header.pop_back();
   const std::string temporary = path + ".tmp";
@@ -98,8 +114,10 @@ bool write_trace(const Partial& state, uint64_t tick, uint64_t actor, uint64_t s
   }
   error.clear(); return true;
 }
-bool capture_ram_cpu_inventory(const std::function<bool()>& frozen, uint64_t generation, Partial& output, std::string& error) {
-  if (!frozen || !frozen()) { error = "native observation requires a valid frozen generation and RSX hold"; return false; }
+bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uint64_t generation, Partial& output, std::string& error) {
+  observation_guard::Guard<&::rsx::get_current_renderer> guard(generation,original_frozen);
+  const auto frozen=[&]{return guard.check(error);};
+  if (!frozen()) return false;
   Partial result;
   // Diagnostic inventory only: no unknown FXO object is dereferenced, serialized
   // or treated as covered. Every emitted name comes from static native typeinfo.
@@ -382,6 +400,41 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& frozen, uint64_t gen
       native_runtime::Words runtime;
       if(native_runtime::capture(frozen,generation,runtime,error)) {
         result.runtime_words_count=runtime.size();project_words("runtime.",runtime);
+      } else append_error(error);
+    }
+#endif
+#ifdef EMUCAP_RPCS3_OWN_FIELDS
+    if(native_profile::requested()) {
+      result.own_fields_attempted=true;
+      native_own_fields::Lease lease;lease.generation=generation;lease.renderer=::rsx::get_current_renderer();
+      lease.verify_leases=[&](uint64_t requested,std::string& reason){
+        native_profile::Receipt profile;
+        if(requested!=generation||!frozen()||!result.runtime_words_count||!native_profile::read(profile,reason)) {
+          if(reason.empty())reason="retained native controller/runtime/IDM/FXO lease unavailable";return false;
+        }
+        reason.clear();return true;
+      };
+      lease.get_avconf_manager=native_services::get_avconf;
+      // NO USB verifier: no claim that generic actor pause excludes USB/file/
+      // device writers. That family has an explicit durable unsupported status.
+      native_own_fields::Result own;
+      const bool complete=native_own_fields::capture(lease,own,error);
+      result.own_fields_complete=complete;
+      if(complete!=own.complete())append_error("invalid native own-fields completion contract");
+      for(const auto& family:own.families) {
+        const auto name=std::string(native_own_fields::family_name(family.family));
+        const bool captured=family.status==native_own_fields::Status::captured;
+        result.own_fields_status.push_back({name,captured?"captured":"unsupported",family.reason,family.words.size()});
+        if(captured) {
+          const auto prefix="own_fields."+name+".";
+          result.own_fields_words_count+=family.words.size();project_words(prefix.c_str(),family.words);
+        }
+      }
+      native_services::Result services;
+      if(native_services::capture(frozen,generation,services,error)) {
+        result.service_words_count=services.words.size();project_words("services.",services.words);
+        for(const auto& family:services.families)
+          result.service_status.push_back({family.family,"captured","",family.words.size()});
       } else append_error(error);
     }
 #endif

@@ -23,6 +23,8 @@ cache = adapter / 'work/scheduler/objects'
 cache.mkdir(parents=True, exist_ok=True)
 header_hashes = {}
 static_profile = '--static-profile' in sys.argv
+own_fields = '--own-fields' in sys.argv
+assert not own_fields or static_profile, 'own-fields requires the private static birth profile'
 def digest(path):
     key = str(path)
     if key not in header_hashes:
@@ -132,6 +134,15 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             subprocess.run(['python3',str(adapter/f'experimental/apply-{helper}-hooks.py'),
                             str(adapter/'work/rpcs3'),str(destination)],check=True)
         subprocess.run(['python3',str(adapter/'experimental/apply-static-worker-hooks.py'),str(overlay)],check=True)
+        if own_fields:
+            for helper,destination in (
+                ('libio-state',overlay/'rpcs3'),('game-state',overlay/'rpcs3'),
+                ('avconf',overlay/'rpcs3'),('video-config',overlay/'rpcs3'),
+                ('usio-state',overlay/'rpcs3'),('small-metadata',overlay/'rpcs3'),
+                ('service-counters',overlay)):
+                subprocess.run(['python3',str(adapter/f'experimental/apply-{helper}-hooks.py'),
+                                str(adapter/'work/rpcs3'),str(destination)],check=True)
+            subprocess.run(['python3',str(adapter/'experimental/apply-native-service-bindings.py'),str(overlay)],check=True)
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -164,10 +175,30 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             unit=next(overlay.rglob(name));pairs.append((unit,'/'+str(unit.relative_to(overlay/'rpcs3'))))
         for name in ('ppu_interpreter_state','spu_interpreter_state','spu_compiler_idle','debug_workers_idle','jit_idle','cpu_limits'):
             pairs.append((adapter/f'host/emucap_rpcs3_{name}.cpp','/emucap/emucap_rpcs3.cpp'))
+    if own_fields:
+        pairs += [(adapter/'experimental'/name,'/emucap/emucap_rpcs3.cpp') for name in ('native_own_fields.cpp','native_services.cpp')]
+        for relative in ('Cell/Modules/sys_io_.cpp','Cell/Modules/cellAvconfExt.cpp','Cell/lv2/sys_game.cpp',
+                         'RSX/Utils/rsx_utils.cpp','Cell/Modules/cellResc.cpp','Io/usio.cpp',
+                         'Cell/Modules/cellGameExec.cpp','Cell/Modules/cellSysutilNpEula.cpp','Cell/lv2/sys_config.cpp'):
+            pairs.append((overlay/'rpcs3/Emu'/relative,'/Emu/'+relative))
+        for name in ('gcm_config','libio_state','game_state','avconf','video_config','usio_state','small_metadata','service_counters'):
+            pairs.append((adapter/f'host/emucap_rpcs3_{name}.cpp','/emucap/emucap_rpcs3.cpp'))
     # Fingerprint every generated header and its overlay generator. No runtime
     # path enters the signature, so temporary directory names do not force rebuild.
     generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp')}
     overlay_signature = b'native-overlay-v3' + json.dumps(sorted(generated)).encode()
+    # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
+    # its final composed source once, never duplicate the same object at link.
+    unique_pairs=[];seen_sources={}
+    for source,suffix in pairs:
+        key=source.resolve()
+        if key in seen_sources:
+            earlier=next(row for row in commands if row['file'].endswith(seen_sources[key]))
+            current=next(row for row in commands if row['file'].endswith(suffix))
+            assert earlier['file']==current['file'],('ambiguous native TU command',key)
+            continue
+        seen_sources[key]=suffix;unique_pairs.append((source,suffix))
+    pairs=unique_pairs
     objects = []
     for index, (source, suffix) in enumerate(pairs):
         entry = next(row for row in commands if row['file'].endswith(suffix))
@@ -176,8 +207,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         metadata = output.with_suffix('.json')
         diagnostic_flag = '--trace-scheduler' in sys.argv and source.name == 'native_scheduler.cpp'
         static_flag = static_profile and source.name == 'native_observe.cpp'
+        own_flag = own_fields and source.name == 'native_observe.cpp'
         signature = hashlib.sha256(entry['command'].encode() + source.read_bytes() +
-                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'')).hexdigest()
+                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'')).hexdigest()
         reuse = False
         if output.exists() and metadata.exists():
             old = json.loads(metadata.read_text())
@@ -200,6 +232,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         args[1:1] = ['-MD', '-MF', str(dependencies)]
         if diagnostic_flag: args.insert(1, '-DEMUCAP_RPCS3_DIAGNOSTIC_TRACE=1')
         if static_flag: args.insert(1, '-DEMUCAP_RPCS3_STATIC_PROFILE=1')
+        if own_flag: args.insert(1, '-DEMUCAP_RPCS3_OWN_FIELDS=1')
         print('compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
         assert output.stat().st_size > 0
