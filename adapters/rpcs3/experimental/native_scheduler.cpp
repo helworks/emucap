@@ -9,6 +9,7 @@
 #include "native_timers.h"
 #include "native_vblank.h"
 #include "native_hle_commands.h"
+#include "native_rsx_turn.h"
 #include "scheduler.h"
 #include "Emu/emucap/emucap_rpcs3.h"
 #include "Emu/Cell/PPUThread.h"
@@ -112,6 +113,11 @@ bool deliver_deadlines(ppu_thread& source, bool blocked=false) {
           [&]{return schedule.enter_device_delegate(source.id,event);},
           [&]{return schedule.leave_device_delegate(source.id,event);},error);
       }
+      else if(event.domain==3) {
+        ok=schedule.delegate_device_event(source.id,event)&&native_rsx_turn::deliver(source,event.id,event.deadline,
+          [&]{return schedule.enter_device_delegate(source.id,event);},
+          [&]{return schedule.leave_device_delegate(source.id,event);},error);
+      }
       if(!ok){
         std::fprintf(stderr,"[emucap-native-device] delivery rejected: %s\n",error.c_str());
         // A rejected pre-post transaction is terminal for this private profile.
@@ -132,6 +138,7 @@ bool deliver_deadlines(ppu_thread& source, bool blocked=false) {
         if(!native_vblank::advance(event.deadline,error)||!synchronize_vblank(source)){schedule.cancel();return false;}
         if(!blocked&&!schedule.requires_handoff(source.id)&&!reacquire(source))return false;
       }
+      if(event.domain==3&&!blocked&&!schedule.requires_handoff(source.id)&&!source.is_stopped()&&!reacquire(source))return false;
     }
     // Native periodic transitions may still be due at this same logical tick.
     if (!synchronize_timers(source)) return false;
@@ -224,6 +231,13 @@ bool admit(ppu_thread& ppu) {
 }
 bool instruction(ppu_thread& ppu) {
   if (!enabled()) return true;
+  // Actual GPU startup and published FIFO work precede HLE's renderer/VBlank
+  // waits. Otherwise that startup would wait for a turn this source never gave.
+  std::optional<uint64_t> rsx_epoch;std::string rsx_error;
+  if(!native_rsx_turn::prepare(ppu,rsx_epoch,rsx_error)) {
+    std::fprintf(stderr,"[emucap-rsx-turn] %s\n",rsx_error.c_str());schedule.cancel();return false;
+  }
+  if(rsx_epoch&&(!schedule.set_device_event(ppu.id,{3,*rsx_epoch,schedule.now()})||!deliver_deadlines(ppu)))return false;
   std::string hle_error;
   if (!native_hle_commands::synchronize(ppu,hle_error)) {
     std::fprintf(stderr,"[emucap-native-hle] %s\n",hle_error.c_str());schedule.cancel();return false;
@@ -323,7 +337,15 @@ bool await_native_wait(uint32_t id) {
 uint64_t timebase() { return schedule.now(); }
 uint64_t guest_us() { return schedule.now() / 80; }
 void retire(uint32_t id) { if (enabled()) { trace("actor.retire.before",nullptr,id); native_lv2::retire(id); schedule.finish(id); trace("actor.retire.after",nullptr,id); } }
-void cancel() { if (enabled()) { native_vblank::cancel(); native_replay::cancel(); native_boundary::cancel(); schedule.cancel(); } }
+void cancel() { if (enabled()) { native_rsx_turn::cancel();native_vblank::cancel(); native_replay::cancel(); native_boundary::cancel(); schedule.cancel(); } }
+bool physical_owner(uint64_t source) {return enabled()&&schedule.is_owner(source);}
+bool can_reacquire(ppu_thread& source) {return !source.is_stopped()&&!(source.state & cpu_flag::ret)&&!schedule.requires_handoff(source.id);}
+bool read_actual_delegate(CoreTurn& output) {
+  const auto actual=schedule.actual_device_delegate();
+  if(!actual)return false;
+  output={actual->source,actual->event.domain,actual->event.id,actual->event.deadline,actual->tick,actual->sequence};
+  return true;
+}
 Checkpoint checkpoint() {
   const auto position = schedule.position();
   return {position.tick, position.actor, position.sequence};
@@ -331,6 +353,9 @@ Checkpoint checkpoint() {
 std::vector<std::pair<std::string, uint64_t>> semantic_words() {
   auto words = schedule.semantic_words();
   const auto vblank=native_vblank::semantic_words();words.insert(words.end(),vblank.begin(),vblank.end());
+  if(native_rsx_turn::enabled()) {
+    const auto rsx=native_rsx_turn::semantic_words();words.insert(words.end(),rsx.begin(),rsx.end());
+  }
   words.emplace_back("clock.ticks_per_us", 80);
   words.emplace_back("clock.epoch_seconds", 1704067200);
   return words;

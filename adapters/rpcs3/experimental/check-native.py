@@ -25,8 +25,10 @@ header_hashes = {}
 static_profile = '--static-profile' in sys.argv
 own_fields = '--own-fields' in sys.argv
 hle_commands = '--hle-vblank' in sys.argv
+rsx_turns = '--rsx-turns' in sys.argv
 assert not own_fields or static_profile, 'own-fields requires the private static birth profile'
 assert not hle_commands or static_profile, 'HLE commands require the private static birth profile'
+assert not rsx_turns or hle_commands, 'RSX turns require the private HLE/static profile'
 def digest(path):
     key = str(path)
     if key not in header_hashes:
@@ -152,6 +154,15 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         gcm.parent.mkdir(parents=True,exist_ok=True)
         if not gcm.exists():gcm.write_bytes(subprocess.check_output(['git','-C',str(adapter/'work/rpcs3'),'show','HEAD:rpcs3/Emu/Cell/Modules/cellGcmSys.cpp']))
         subprocess.run(['python3',str(adapter/'experimental/apply-hle-command-hooks.py'),str(overlay)],check=True)
+    if rsx_turns:
+        for relative in ('rpcs3/Emu/RSX/RSXFIFO.cpp','rpcs3/Emu/RSX/NV47/HW/nv406e.cpp'):
+            dst=overlay/relative
+            if not dst.exists():
+                dst.parent.mkdir(parents=True,exist_ok=True)
+                dst.write_bytes(subprocess.check_output(['git','-C',str(adapter/'work/rpcs3'),'show','HEAD:'+relative]))
+        subprocess.run(['python3',str(adapter/'experimental/apply-fifo-state-hooks.py'),
+                        str(adapter/'work/rpcs3'),str(overlay)],check=True)
+        subprocess.run(['python3',str(adapter/'experimental/apply-rsx-turn-hooks.py'),str(overlay)],check=True)
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -195,6 +206,11 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # The adapter's scheduler/VBlank objects reference the opt-in sidecar even
     # when its HLE profile is off; no unselected native command body is altered.
     pairs += [(adapter/'experimental/native_hle_commands.cpp','/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter/('experimental/native_rsx_turn.cpp' if rsx_turns else 'experimental/native_rsx_turn_disabled.cpp'),'/emucap/emucap_rpcs3.cpp')]
+    if rsx_turns:
+        pairs.append((adapter/'host/emucap_rpcs3_fifo_state.cpp','/emucap/emucap_rpcs3.cpp'))
+        pairs.append((overlay/'rpcs3/Emu/RSX/RSXFIFO.cpp','/Emu/RSX/RSXFIFO.cpp'))
+        pairs.append((overlay/'rpcs3/Emu/RSX/NV47/HW/nv406e.cpp','/Emu/RSX/NV47/HW/nv406e.cpp'))
     if hle_commands:
         roots=['Cell/PPUThread.cpp','Cell/PPUModule.cpp','RSX/RSXThread.cpp','RSX/rsx_methods.cpp',
                'Cell/lv2/sys_ppu_thread.cpp','Cell/lv2/sys_interrupt.cpp','Cell/Modules/cellFs.cpp',
@@ -217,7 +233,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # Adding the optional, uniquely named out-of-line sidecar header cannot
     # affect unrelated include resolution. Its actual users remain dependency
     # hashed; preserve the existing cache key for TUs which never include it.
-    stable_names=[p for p in generated if not p.endswith('/native_hle_commands.h')]
+    stable_names=[p for p in generated if not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h'))]
     overlay_signature = b'native-overlay-v3' + json.dumps(sorted(stable_names)).encode()
     # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
     # its final composed source once, never duplicate the same object at link.
