@@ -25,6 +25,25 @@ native trace errors are empty. The 134-input receipt is retained under
 in the surrounding workspace. This proves those runtime subsets; full FXO
 admission and complete witnesses remain closed.
 
+The private HLE command profile additionally selects `libgcm_sys.sprx:hle`
+before native process entry. Actual GCM initialization creates the native IRQ;
+its command queue uses a retained producer capability and real LV2/Core waits.
+Callback completion requires native fast-call return, successful native sleep
+and a reset empty command wait. Guest counters alone do not establish it.
+Two fresh processes agree at all four complete checkpoints with binary SHA256
+`3d930610c362450dd93b6c11b6812d19622e19f5f27a55e89e1d4e497867aa29`.
+Three callbacks complete with argument 1; all eight semantic traces have empty
+errors. Seven invalid command lists, duplicate, stale, foreign and wrong-target
+producer probes preserve the native queue and counter. A real callback sleeping
+in guest time makes the next VBlank reject before posting: native count 1,
+posted 1, completed 0 and queue size 1. The same binary passes the six original
+clock regressions with HLE and observation disabled. The 182-input receipt and
+nine caller override records are retained at
+`evidence/continuation-linux/rpcs3-native-hle-final-receipt.json` and
+`rpcs3-native-hle-final-source/manifest.json` in the surrounding workspace.
+This profile requires an empty graphics FIFO and no flip handler. Active FIFO,
+busy-callback delivery, graphics/menu, full witnesses and replay remain open.
+
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
 actual delegated lease. VBlank preflight retains context, IDM and queue locks
