@@ -14,8 +14,8 @@ ring submissions. General scheduling of guest threads and asynchronous devices r
 - Writing the ring buffer write pointer (CP_RB_WPTR) blocks the writing guest thread until the
   command processor has executed everything up to it (or stalls in WAIT_REG_MEM), so GPU-written
   memory (fences, read pointer write-back, resolves) is complete before the guest continues.
-- The title's main thread calls g_emucap_thread_entry_hook before its first guest instruction
-  (the controlled start).
+- The title's main thread calls g_emucap_thread_entry_hook before DLL thread-attach callbacks,
+  queued APCs or its entry-point instruction (the controlled start).
 
 Guest threads still run on host threads; a title with several concurrently runnable guest
 threads is not made deterministic by these edits.
@@ -194,13 +194,15 @@ edit("src/xenia/kernel/xthread.cc",
      "    return EmucapDeterministicDelay(alertable, interval);\n"
      "  }\n")
 edit("src/xenia/kernel/xthread.cc",
-     "  // Dispatch any APCs that were queued before the thread was created first.\n"
-     "  DeliverAPCs();\n",
-     "  // Dispatch any APCs that were queued before the thread was created first.\n"
-     "  DeliverAPCs();\n\n"
+     "  // Let the kernel know we are starting.\n"
+     "  kernel_state()->OnThreadExecute(this);\n\n"
+     "  // Dispatch any APCs that were queued before the thread was created first.\n",
      "  if (main_thread_ && g_emucap_thread_entry_hook) {\n"
      "    g_emucap_thread_entry_hook();\n"
-     "  }\n")
+     "  }\n\n"
+     "  // Let the kernel know we are starting.\n"
+     "  kernel_state()->OnThreadExecute(this);\n\n"
+     "  // Dispatch any APCs that were queued before the thread was created first.\n")
 
 # ---- synchronous command processor ------------------------------------------------------------
 edit("src/xenia/gpu/command_processor.h",

@@ -35,7 +35,8 @@ None for an unencrypted homebrew `.xex`. Retail discs and packages are the opera
   to the next 1/60 s frame time; the guest system time starts at 2024-01-01). The 1 ms
   KeTimeStampBundle host timer and the host-paced vblank thread are off; the vblank is raised at
   each swap. A guest write of `CP_RB_WPTR` waits until the command processor has executed the ring
-  (or stalls in `WAIT_REG_MEM`). The main thread parks before its first instruction for
+  (or stalls in `WAIT_REG_MEM`). The main thread parks before DLL thread-attach callbacks,
+  queued APCs and its entry-point instruction for
   `start_frozen` (`pre_first_instruction`). General scheduling of guest threads and asynchronous
   device events remains open work; replay validation rejects divergent state.
 - `step` counts guest swaps on the command processor thread. In deterministic mode a frozen stop
@@ -61,3 +62,5 @@ The replay payload codec has a standalone regression test:
 `adapters/xenia/tests/test-replay.sh`.
 Protected memory reads and fresh restart profiles are covered by
 `sh adapters/xenia/tests/test-digest.sh` (Linux).
+The controlled-start ordering test exercises the patched `XThread::Execute` prefix:
+`sh adapters/xenia/tests/test-entry.sh [patched-xenia-checkout]`.
