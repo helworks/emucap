@@ -71,6 +71,14 @@ empty. The diagnostic receipt is `rpcs3-rsx-menu-observe-real2-receipt.json` in 
 workspace evidence directory. Complete GPU/device admission, state restore and
 replay remain unproven; the observed menu does not enable those capabilities.
 
+Two further fresh processes repeat six frame-timed MCP taps: down, cross,
+circle, down, cross, circle. All nine returned state objects and PNGs agree,
+three frozen replies/images remain stable at each point, all 30 trace errors
+are empty, and both processes stop normally at frame 34. Visual checks confirm
+selection changes, submenu entry and return. The input receipt is
+`rpcs3-rsx-menu-input-two-fresh-parent.json` in the workspace evidence directory.
+These observations do not establish all pad writer leases or full state/replay.
+
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
 actual delegated lease. VBlank preflight retains context, IDM and queue locks
