@@ -10,7 +10,20 @@ an empty RSX FIFO. It covers real PPU thread creation/atomics/sleep/join, native
 one-shot/periodic timers and raw-context VBlank events. HLE VBlank, active FIFO
 ordering, SPU execution and other renderers are not approved by these proofs.
 The clock proof retains the original SPU LLVM/precompilation configuration;
-it is not evidence for a future profile with different settings.
+it is separate from the static runtime profile below.
+
+The private static runtime profile seals the actual resolved configuration
+after fixups and before FXO construction. It requires static PPU/SPU decoding,
+SPU cache and LLVM precompilation disabled, and profiling/debug work disabled.
+Restore and directory-scan modes reject before their effects. Two fresh cold
+processes agree with binary SHA256
+`2c1d71173d591fc6c3646649260e4b9a188bdec0894e454f92f056abb0396d28`.
+Each of four checkpoints captures 144722 runtime words covering interpreter
+bindings, idle compiler/debug workers, empty JIT maps and CPU limits. Eight
+native trace errors are empty. The 134-input receipt is retained under
+`evidence/continuation-linux/rpcs3-native-static-runtime-v2-source/manifest.json`
+in the surrounding workspace. This proves those runtime subsets; full FXO
+admission and complete witnesses remain closed.
 
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
