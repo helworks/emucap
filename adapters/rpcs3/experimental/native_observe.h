@@ -17,6 +17,7 @@ struct Partial {
   uint64_t ipc_words_count = 0;
   uint64_t foreign_idm_words_count = 0;
   uint64_t timer_worker_words_count = 0;
+  uint64_t runtime_words_count = 0;
   uint64_t main_module_words_count = 0, npdrm_words_count = 0;
   uint64_t pagefault_words_count = 0, bgm_words_count = 0, spu_group_words_count = 0;
   uint64_t dispatch_words_count = 0, prx_names_words_count = 0;

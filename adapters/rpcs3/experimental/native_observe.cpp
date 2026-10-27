@@ -12,6 +12,10 @@
 #include "native_ipc.h"
 #include "native_audio.h"
 #include "native_timers.h"
+#ifdef EMUCAP_RPCS3_STATIC_PROFILE
+#include "native_runtime.h"
+#include "native_profile.h"
+#endif
 #include "emucap_rpcs3_vm_globals.h"
 #include "emucap_rpcs3_sysutil.h"
 #include "emucap_rpcs3_npdrm_keys.h"
@@ -373,6 +377,14 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& frozen, uint64_t gen
     if (native_timers::capture_worker(frozen, resolve_timer, timer_worker, error)) {
       result.timer_worker_words_count = timer_worker.size(); project_words("timer_worker.", timer_worker);
     } else append_error(error);
+#ifdef EMUCAP_RPCS3_STATIC_PROFILE
+    if(native_profile::requested()) {
+      native_runtime::Words runtime;
+      if(native_runtime::capture(frozen,generation,runtime,error)) {
+        result.runtime_words_count=runtime.size();project_words("runtime.",runtime);
+      } else append_error(error);
+    }
+#endif
     npdrm_keys::State private_keys;
     const auto* keys = g_fxo->is_init<loaded_npdrm_keys>() ? &g_fxo->get<loaded_npdrm_keys>() : nullptr;
     if (npdrm_keys::capture(keys, {generation, true}, private_keys, error)) {
