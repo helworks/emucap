@@ -166,6 +166,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_root.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/admission_observer.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'host/emucap_rpcs3_diagnostic_identity.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_boundary.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_replay.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_resources.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -233,7 +236,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # Adding the optional, uniquely named out-of-line sidecar header cannot
     # affect unrelated include resolution. Its actual users remain dependency
     # hashed; preserve the existing cache key for TUs which never include it.
-    stable_names=[p for p in generated if not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h'))]
+    stable_names=[p for p in generated if not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h','/native_root.h'))]
     overlay_signature = b'native-overlay-v3' + json.dumps(sorted(stable_names)).encode()
     # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
     # its final composed source once, never duplicate the same object at link.

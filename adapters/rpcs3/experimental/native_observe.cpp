@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "stdafx.h"
 #include "native_observe.h"
+#include "native_root.h"
 #include "native_scheduler.h"
 #include "native_resources.h"
 #include "native_lv2.h"
@@ -503,6 +504,13 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
     result.device_error += error;
   }
   if (!frozen()) { error = "native observation invalidated by cancellation/resume"; return false; }
+  native_root::Status root_status;
+  if (!native_root::capture(generation,frozen,result,root_status,error)) return false;
+  if (const char* directory=std::getenv("EMUCAP_RPCS3_NATIVE_WORDS_DIR");directory&&*directory) {
+    const auto position=native_scheduler::checkpoint();
+    const auto path=std::string(directory)+"/root/generation-"+std::to_string(generation)+".json";
+    if(!native_root::write_trace(root_status,position.tick,position.actor,position.sequence,path,error))return false;
+  }
   output = std::move(result);
   error.clear();
   return true;
