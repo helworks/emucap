@@ -67,7 +67,9 @@ Core:
   PPU Decoder: ${EMUCAP_RPCS3_PPU_DECODER:-Recompiler (LLVM)}
   SPU Decoder: ${EMUCAP_RPCS3_SPU_DECODER:-Recompiler (LLVM)}
 Video:
-  Renderer: ${EMUCAP_RPCS3_RENDERER:-Vulkan}
+  Renderer: "${EMUCAP_RPCS3_RENDERER:-Vulkan}"
+  Shader Compiler Threads: ${EMUCAP_RPCS3_SHADER_THREADS:-0}
+  Shader Mode: "${EMUCAP_RPCS3_SHADER_MODE:-Legacy Recompiler (single-threaded)}"
   Write Color Buffers: true
   VSync: false
 Audio:

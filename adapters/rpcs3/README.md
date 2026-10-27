@@ -39,6 +39,9 @@ adapters/rpcs3/work/build/emucap-rpcs3-host --install-firmware PS3UPDAT.PUP <fir
 - Self-paced producer: requests run on the producer's service thread. A frozen stop is
   `Emu.Pause()`; `step(n)` resumes with pause-after-n-flips armed, so RPCS3 stops itself at the
   n-th emulated flip. No savestates wired, no controlled start (the frozen stop waits for the boot).
+- Shader compilation is synchronous by default, avoiding eager shader-interpreter preloading
+  with software Vulkan. Override with `EMUCAP_RPCS3_SHADER_MODE` and
+  `EMUCAP_RPCS3_SHADER_THREADS`. Renderer names are quoted so `Null` selects RPCS3's null renderer.
 - Buttons: `cross circle square triangle l1 r1 l2 r2 select start l3 r3 up right down left`.
 - Memory: `vm` (32-bit guest space, mapped pages only) and `main` (main memory window, batch).
 - `get_state` reports the first PPU thread's GPRs, PC, LR and CTR.
