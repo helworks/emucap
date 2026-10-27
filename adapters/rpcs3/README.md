@@ -36,13 +36,30 @@ adapters/rpcs3/work/build/emucap-rpcs3-host --install-firmware PS3UPDAT.PUP <fir
 
 - Needs an X display (Xvfb works); `--headless` renders nothing. Vulkan renderer by default (llvmpipe OpenGL lacks GL_ARB_bindless_texture, which the RPCS3 GL backend needs)
   (`EMUCAP_RPCS3_RENDERER`), Write Color Buffers on.
-- Self-paced producer: requests run on the producer's service thread. A frozen stop is
-  `Emu.Pause()`; `step(n)` resumes with pause-after-n-flips armed, so RPCS3 stops itself at the
-  n-th emulated flip. No savestates wired, no controlled start (the frozen stop waits for the boot).
+- Self-paced producer: requests wait for the explicit boot result before the adapter becomes
+  ready. With `start_frozen`, CLI autostart is suppressed and the machine remains in RPCS3's
+  ready state before its first guest instruction; the first resume/step calls `Run(false)`.
+  Runtime pauses wait for cooperative CPU actors through HLE, audited logical waits and
+  VBlank/timer actors, followed by a separate RSX acknowledgement. In-flight host I/O stays
+  active until it reaches a safe checkpoint; an upstream wait flag alone never acknowledges
+  quiescence. `step(n)` uses pause-after-n-flips.
+  Startup failures and cancellation are explicit errors.
+  Savestates are not wired.
 - Shader compilation is synchronous by default, avoiding eager shader-interpreter preloading
   with software Vulkan. Override with `EMUCAP_RPCS3_SHADER_MODE` and
   `EMUCAP_RPCS3_SHADER_THREADS`. Renderer names are quoted so `Null` selects RPCS3's null renderer.
+- Deterministic scheduling of multiple PPU threads and SPUs remains open work. Controlled
+  startup alone does not establish repeatable replay.
 - Buttons: `cross circle square triangle l1 r1 l2 r2 select start l3 r3 up right down left`.
 - Memory: `vm` (32-bit guest space, mapped pages only) and `main` (main memory window, batch).
 - `get_state` reports the first PPU thread's GPRs, PC, LR and CTR.
 - `screenshot` is the flipped display buffer (A8R8G8B8) from RSX local memory.
+
+Native pause/boot regressions cover cancellation, wakeups and deferred signal consumption.
+The real threaded ELF fixture passed controlled entry, repeated frozen RAM/register reads,
+two PPU workers with 16 atomic/time/sleep iterations each, joins 1/2 and stop while frozen.
+An additional ELF exits a joinable worker before its parent calls join. It passed pause
+in that zombie wait, resume/join with result 43 and stop while frozen; native hook tests
+also cover spurious wakeups and cancellation before cleanup.
+This fixture has no RSX context; VBlank delivery and general asynchronous producers still need
+runtime coverage. Experimental scheduler code is not enabled by the build recipe.

@@ -1,7 +1,8 @@
 // emucap producer integration for RPCS3 (PlayStation 3).
 //
 // build.sh copies this file into the RPCS3 work tree (rpcs3/Emu) and applies the hook patch. The
-// producer is self-paced: requests run on its own service thread, a frozen stop is Emu.Pause(),
+// producer is self-paced: requests run on its own service thread, initial frozen is ready and
+// runtime pauses wait for cooperative CPU/auxiliary actors and a separate RSX acknowledgement,
 // and step(n) uses RPCS3's pause-after-N-flips frame advance, so the guest stops at exactly the
 // n-th emulated flip. The RSX flip hook counts flips and keeps the displayed buffer, read back from
 // guest local memory (requires "Write Color Buffers"). cellPad port 0 reports the held buttons.
@@ -18,14 +19,18 @@
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/Cell/PPUThread.h"
+#include "Emu/Cell/SPUThread.h"
+#include "Emu/CPU/CPUThread.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #if __has_include("emucap_build_id.h")
@@ -36,6 +41,12 @@
 #endif
 
 std::atomic<bool> g_emucap_pad_active{false};
+
+namespace {
+EmucapRpcs3Boot g_boot;
+emucap_rpcs3::PauseCoordinator g_pause;
+std::atomic<bool> g_managed{false};
+}  // namespace
 std::atomic<uint32_t> g_emucap_pad_digital1{0};
 std::atomic<uint32_t> g_emucap_pad_digital2{0};
 
@@ -59,18 +70,47 @@ std::atomic<uint64_t> g_flips{0};
 std::mutex g_frame_mutex;
 FrameImage g_frame;
 
-bool wait_until(const std::function<bool()>& done, int64_t deadline_ms) {
+// Wait for an emulator state change with no host-time limit. Only the requested state,
+// explicit guest stop, or lifecycle cancellation determines the result.
+void wait_until(const std::function<bool()>& done) {
 	while (!done()) {
-		const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-			std::chrono::steady_clock::now().time_since_epoch()).count();
-		if (now >= deadline_ms) return false;
+		if (g_boot.cancelled()) throw std::runtime_error("RPCS3 operation cancelled");
+		if (Emu.IsStopped()) throw std::runtime_error("RPCS3 guest stopped");
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 	}
-	return true;
 }
 
-int64_t now_ms() {
-	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+// The service is a std::thread, so use an explicit acknowledgement rather than
+// BlockingCallFromMainThread's named_thread contract. A cancelled queued callback
+// retains its shared completion object and never touches the backend.
+void on_main_thread(std::function<void()> action) {
+	struct Completion {
+		std::mutex mutex;
+		std::condition_variable cv;
+		bool done = false;
+		std::string error;
+	};
+	auto completion = std::make_shared<Completion>();
+	Emu.CallFromMainThread([completion, action = std::move(action)] {
+		std::string error;
+		try {
+			if (g_boot.cancelled()) throw std::runtime_error("RPCS3 operation cancelled");
+			action();
+		} catch (const std::exception& e) {
+			error = e.what();
+		} catch (...) {
+			error = "RPCS3 main-thread operation failed";
+		}
+		std::lock_guard<std::mutex> lock(completion->mutex);
+		completion->error = error;
+		completion->done = true;
+		completion->cv.notify_all();
+	}, nullptr, false);
+	std::unique_lock<std::mutex> lock(completion->mutex);
+	while (!completion->done && !g_boot.cancelled())
+		completion->cv.wait_for(lock, std::chrono::milliseconds(2));
+	if (g_boot.cancelled()) throw std::runtime_error("RPCS3 operation cancelled");
+	if (!completion->error.empty()) throw std::runtime_error(completion->error);
 }
 
 class Rpcs3Backend : public emucap_producer::Backend {
@@ -142,33 +182,110 @@ public:
 		image = g_frame;
 		return true;
 	}
-	bool controlled_start() const override { return false; }
+	// Load parks in ready; Run(false) is deferred until the first resume/step.
+	bool controlled_start() const override { return true; }
+	bool wait_until_ready(std::string& error) override {
+		if (boot_ready_) return true;
+		if (!g_boot.wait(error)) return false;
+		if (emucap_rpcs3_start_frozen_requested() && !Emu.IsReady()) {
+			error = "RPCS3 controlled boot did not reach ready";
+			return false;
+		}
+		wait_until([] { return Emu.IsReady() || Emu.IsRunning() || Emu.IsPaused(); });
+		boot_ready_ = true;
+		return true;
+	}
+	void cancel_pending() override {
+		g_boot.cancel();
+		g_pause.cancel();
+	}
+	// Called only on the service thread, or after that thread has been joined,
+	// and before upstream destroys the renderer.
+	void release_rsx() {
+		if (halted_rsx_) {
+			halted_rsx_->unpause();
+			halted_rsx_ = nullptr;
+		}
+	}
 	bool self_paced() const override { return true; }
 	uint64_t frame_count() const override { return g_flips.load(); }
 	void halt() override {
-		// The guest boots (and compiles PPU code) after the producer connects; a frozen stop
-		// waits for it to run first.
-		wait_until([] { return Emu.IsRunning() || Emu.IsPaused(); }, now_ms() + 240000);
-		if (!Emu.IsRunning()) return;
-		Emu.Pause(false, false);
-		wait_until([] { return Emu.IsPaused() || Emu.IsStopped(); }, now_ms() + 10000);
+		std::string error;
+		if (!wait_until_ready(error)) throw std::runtime_error(error);
+		// BootGame returned successfully and Run has never been called. CPU and
+		// renderer startup are still parked by the upstream ready/stop protocol.
+		const bool ready = Emu.IsReady();
+		if (!ready) {
+			wait_until([] { return Emu.IsRunning() || Emu.IsPaused(); });
+			on_main_thread([] {
+				if (Emu.IsRunning()) Emu.Pause(false, false);
+				if (!Emu.IsPaused()) throw std::runtime_error("RPCS3 could not pause");
+			});
+		}
+		pause_generation_ = g_pause.request_pause();
+		// Pause sets debug flags without notifying CPU state waiters. A CPU
+		// already asleep for native scheduling must wake and reach its own
+		// audited checkpoint; its old wait flag is not a cooperative ack.
+		auto wake = [](u32, cpu_thread& cpu) { cpu.notify(); };
+		if (g_fxo->is_init<id_manager::id_map<named_thread<ppu_thread>>>())
+			idm::select<named_thread<ppu_thread>>(wake);
+		if (g_fxo->is_init<id_manager::id_map<named_thread<spu_thread>>>())
+			idm::select<named_thread<spu_thread>>(wake);
+		if (!g_pause.wait_until_quiescent(pause_generation_))
+			throw std::runtime_error("RPCS3 quiescence cancelled");
+		if (ready) return;
+		try {
+			if (!halted_rsx_) {
+				auto* renderer = rsx::get_current_renderer();
+				if (!renderer) throw std::runtime_error("RPCS3 renderer is unavailable");
+				// Same protocol as rsx::thread::pause(), with cancellation so
+				// shutdown can join the service before destroying the renderer.
+				renderer->external_interrupt_lock++;
+				halted_rsx_ = renderer;
+				wait_until([renderer] {
+					return !!renderer->external_interrupt_ack || renderer->is_stopped();
+				});
+				if (renderer->is_stopped()) throw std::runtime_error("RPCS3 renderer stopped");
+			}
+			// CPU actors remain registered through HLE even when cpu_counter has
+			// removed them. cpu_flag::wait alone is never an acknowledgement.
+			if (g_boot.cancelled() || Emu.IsStopped())
+				throw std::runtime_error("RPCS3 stopped while halting");
+		} catch (...) {
+			release_rsx();
+			throw;
+		}
 	}
 	void unhalt() override {
-		if (Emu.IsPaused()) Emu.Resume();
+		release_rsx();
+		if (pause_generation_ && !g_pause.resume(pause_generation_))
+			throw std::runtime_error("RPCS3 resume cancelled");
+		pause_generation_ = 0;
+		on_main_thread([] {
+			if (Emu.IsReady()) Emu.Run(false); // false controls playtime, not pause.
+			else if (Emu.IsPaused()) Emu.Resume();
+			else if (!Emu.IsRunning()) throw std::runtime_error("RPCS3 cannot resume");
+		});
 	}
-	bool advance(uint64_t frames, int64_t deadline_ms, uint64_t& completed, std::string& error) override {
+	bool advance(uint64_t frames, int64_t /*deadline_ms*/, uint64_t& completed, std::string& error) override {
 		completed = 0;
-		auto* rsx = rsx::get_current_renderer();
-		if (rsx && !Emu.IsPaused()) halt();
-		if (!rsx || !Emu.IsPaused()) { error = "the guest is not booted and paused"; return false; }
+		halt();
+		auto* renderer = rsx::get_current_renderer();
+		if (!renderer) { error = "RPCS3 renderer is unavailable"; return false; }
 		const uint64_t before = g_flips.load();
-		rsx->emucap_pause_after_flips((u32)frames);
-		Emu.Resume();
-		const bool ok = wait_until([] { return Emu.IsPaused() || Emu.IsStopped(); }, deadline_ms);
-		if (!ok) halt();
+		renderer->emucap_pause_after_flips((u32)frames);
+		unhalt();
+		wait_until([] { return Emu.IsPaused() || Emu.IsStopped(); });
+		if (Emu.IsStopped()) {
+			completed = g_flips.load() - before;
+			error = "guest_stopped";
+			return false;
+		}
+		// IsPaused is published before CPU acknowledgements and the flip's
+		// remaining RSX work. Confirm both before returning the frame result.
+		halt();
 		completed = g_flips.load() - before;
-		if (!ok) error = "host_deadline";
-		return ok;
+		return true;
 	}
 	std::vector<std::string> active_exceptions() const override {
 		return {"rpcs3.execution.instruction-step-absent", "rpcs3.input-hold.port-zero-only"};
@@ -176,13 +293,17 @@ public:
 	void extend_hello(Json& hello) const override {
 		Json notes = Json::object();
 		notes.set("frames", Json("step counts emulated flips; RPCS3 pauses itself at the n-th flip"));
-		notes.set("frozen", Json("a frozen stop is Emu.Pause(); PPU, SPU and RSX threads are suspended"));
+		notes.set("determinism", Json("deterministic scheduling of multiple PPU threads and SPUs is not implemented"));
+		notes.set("frozen", Json("initial stop waits for explicit boot completion; runtime stops wait for cooperative CPU actors through HLE, audited logical waits, VBlank/timer actors and a separate RSX acknowledgement; unaudited blocking work remains active until it reaches a checkpoint"));
 		notes.set("screenshot", Json("the flipped display buffer read from RSX local memory (requires Write Color Buffers)"));
 		notes.set("savestates", Json("not wired: RPCS3 savestates are boot-time containers, not in-process snapshots"));
 		hello.set("capability_notes", notes);
 	}
 
 private:
+	bool boot_ready_ = false;
+	uint64_t pause_generation_ = 0;
+	rsx::thread* halted_rsx_ = nullptr;
 	std::string content_;
 	std::vector<Region> regions_;
 };
@@ -191,6 +312,34 @@ std::unique_ptr<Rpcs3Backend> g_backend;
 std::unique_ptr<emucap_producer::Producer> g_producer;
 
 }  // namespace
+
+emucap_rpcs3::PauseCoordinator* emucap_rpcs3_pause_coordinator() {
+	return g_managed.load(std::memory_order_acquire) ? &g_pause : nullptr;
+}
+
+bool emucap_rpcs3_start_frozen_requested() {
+	const char* frozen = std::getenv("EMUCAP_START_FROZEN");
+	const char* port = std::getenv("EMUCAP_PORT");
+	const char* token = std::getenv("EMUCAP_SESSION_TOKEN");
+	const char* launch = std::getenv("EMUCAP_LAUNCH_ID");
+	return frozen && std::strcmp(frozen, "1") == 0 && port && std::atoi(port) > 0 &&
+		std::atoi(port) <= 65535 && token && token[0] && launch && launch[0];
+}
+
+void emucap_rpcs3_boot_completed(bool success, const std::string& error) {
+	g_boot.complete(success, error);
+}
+
+void emucap_rpcs3_stop() {
+	if (!g_producer) return;
+	// Wake coordinator parks before producer join. Native waits retain upstream
+	// Kill's notifications/abort path, which follows this service shutdown.
+	g_pause.cancel();
+	g_producer->stop();
+	// Kill calls this before renderer teardown. Only the joined service owned
+	// halted_rsx_, so releasing it here cannot race with halt()/advance().
+	g_backend->release_rsx();
+}
 
 void emucap_rpcs3_start(const std::string& content) {
 	if (g_producer) return;
@@ -203,6 +352,7 @@ void emucap_rpcs3_start(const std::string& content) {
 		return;
 	}
 	g_emucap_pad_active = true;
+	g_managed.store(true, std::memory_order_release);
 }
 
 void emucap_rpcs3_on_flip(rsx::thread* rsx, u32 buffer) {

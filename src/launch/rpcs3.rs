@@ -3,7 +3,8 @@
 //! The host wrapper runs the emucap-patched RPCS3 with a generation-owned profile and the
 //! operator's installed firmware (`EMUCAP_RPCS3_FIRMWARE`). The producer inside RPCS3 is
 //! self-paced: a frozen stop is `Emu.Pause()` and `step` uses RPCS3's pause-after-N-flips frame
-//! advance. RPCS3 boots before the producer can freeze it, so there is no controlled start.
+//! advance. Controlled launches wait for boot completion in RPCS3's ready state, before guest
+//! execution. The first resume or step starts the guest; runtime pauses confirm quiescence.
 
 use super::producer::ProducerAdapter;
 
@@ -17,7 +18,7 @@ pub const ADAPTER: ProducerAdapter = ProducerAdapter {
     accepts_directory: false,
     content_flag: "--rom",
     build_script: "adapters/rpcs3/build.sh",
-    controlled_start: false,
+    controlled_start: true,
 };
 
 #[cfg(test)]

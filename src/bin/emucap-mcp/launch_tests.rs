@@ -3755,6 +3755,7 @@ fn controlled_start_adapters_advertise_and_default_start_frozen() {
         ("game.nds", "nds", Some(crate::args::NdsBackendArgs::Melonds), "melonds"),
         ("game.3dsx", "3ds", None, "azahar"),
         ("game.wuhb", "wiiu", None, "cemu"),
+        ("game.self", "ps3", None, "rpcs3"),
         ("game.iso", "xbox", None, "xemu"),
     ] {
         let plan = start_frozen_plan(file, system, backend);
@@ -3784,7 +3785,6 @@ fn established_controlled_start_adapters_keep_a_running_default() {
 fn hosts_without_a_controlled_start_neither_advertise_nor_default_it() {
     for (file, system, adapter) in [
         ("game.vpk", "psvita", "vita3k"),
-        ("game.self", "ps3", "rpcs3"),
         ("game.pbp", "psp", "ppsspp"),
         ("game.nds", "nds", "desmume_nds"),
     ] {

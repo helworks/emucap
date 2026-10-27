@@ -62,6 +62,12 @@ confirmationBoxExitGame=false
 infoBoxEnabledInstallPUP=false
 infoBoxEnabledInstallPKG=false
 EOF
+AUTOSTART=true
+# The native lifecycle hook also suppresses CLI force-boot. Ready is not paused;
+# the first resume/step calls Run(false) and lets upstream initialize its scheduler.
+if [ "${EMUCAP_START_FROZEN:-0}" = "1" ]; then
+  AUTOSTART=false
+fi
 cat >"$HOME_DIR/emucap-rpcs3.yml" <<EOF
 Core:
   PPU Decoder: ${EMUCAP_RPCS3_PPU_DECODER:-Recompiler (LLVM)}
@@ -79,7 +85,7 @@ Miscellaneous:
   Start games in fullscreen mode: false
   Show shader compilation hint: false
   Show PPU compilation hint: false
-  Automatically start games after boot: true
+  Automatically start games after boot: $AUTOSTART
   Play music during boot sequence: false
 EOF
 cd "$HOME_DIR"
