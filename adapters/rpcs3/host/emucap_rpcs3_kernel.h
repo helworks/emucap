@@ -10,7 +10,8 @@
 namespace emucap_rpcs3::kernel {
 // LV2 SUBSET only, field inventory at RPCS3 pin
 // 2d103407f8715a4feff64012bd2d195878965822: sys_mutex.h, sys_semaphore.h,
-// sys_event.h, sys_timer.h and their shared lv2_obj base in sys_sync.h.
+// sys_event.h, sys_timer.h, sys_lwmutex.h, sys_lwcond.h and their shared
+// lv2_obj base in sys_sync.h.
 //
 // Caller owns a single valid frozen boundary: pin all object/PPU lifetimes,
 // exclude object creation/destruction and ALL writers of these fields/queues
@@ -24,7 +25,8 @@ namespace emucap_rpcs3::kernel {
 // A future backend MUST enumerate and reject unsupported present kernel types;
 // successful capture/canonicalize of this subset cannot certify full coverage.
 enum class ObjectKind : std::uint32_t {
-  mutex = 1, semaphore = 2, event_queue = 3, timer = 4
+  mutex = 1, semaphore = 2, event_queue = 3, timer = 4,
+  lwmutex = 5, lwcond = 6, event_port = 7
 };
 using Words = std::vector<std::pair<std::string, std::uint64_t>>;
 struct State {
@@ -37,7 +39,9 @@ namespace detail {
 inline bool fail(std::string& error, const char* message) { error = message; return false; }
 inline bool known_kind(ObjectKind kind) {
   return kind == ObjectKind::mutex || kind == ObjectKind::semaphore ||
-         kind == ObjectKind::event_queue || kind == ObjectKind::timer;
+         kind == ObjectKind::event_queue || kind == ObjectKind::timer ||
+         kind == ObjectKind::lwmutex || kind == ObjectKind::lwcond ||
+         kind == ObjectKind::event_port;
 }
 inline void word(State& state, std::string name, std::uint64_t value) {
   state.words.emplace_back(std::move(name), value);
@@ -49,6 +53,7 @@ class References {
   struct Queue { const void* address; std::uint32_t id; };
   std::vector<Ppu> ppus_;
   std::vector<Queue> queues_;
+  std::vector<Queue> lwmutexes_;
 public:
   // Only register actual, enumerated PPU/event-queue objects, not arbitrary
   // cpu_thread or external addresses. Native-field template instantiations are
@@ -79,6 +84,20 @@ public:
   bool known_ppu_id(std::uint32_t id) const {
     return std::any_of(ppus_.begin(), ppus_.end(),
                        [id](const Ppu& p) { return p.id == id; });
+  }
+  template <typename NativeLwMutex>
+  bool add_lwmutex(std::uint32_t id, const NativeLwMutex& mutex, std::string& error) {
+    if (!id) return detail::fail(error, "lightweight mutex reference has no guest ID");
+    for (const auto& m : lwmutexes_)
+      if (m.address == &mutex || m.id == id)
+        return detail::fail(error, "duplicate lightweight mutex address or guest ID");
+    lwmutexes_.push_back({&mutex, id});
+    error.clear();
+    return true;
+  }
+  bool known_lwmutex_id(std::uint32_t id) const {
+    return std::any_of(lwmutexes_.begin(), lwmutexes_.end(),
+                       [id](const Queue& m) { return m.id == id; });
   }
   bool event_queue_id(const void* address, std::uint32_t& id) const {
     for (const auto& q : queues_) if (q.address == address) { id = q.id; return true; }
@@ -200,6 +219,69 @@ bool capture_timer(std::uint32_t id, const NativeTimer& timer,
     detail::word(state, "data1", timer.data1);
     detail::word(state, "data2", timer.data2);
   }
+  output = std::move(state);
+  error.clear();
+  return true;
+}
+
+template <typename NativeLwMutex>
+bool capture_lwmutex(std::uint32_t id, const NativeLwMutex& mutex,
+                     const References& refs, State& output, std::string& error) {
+  if (!id) return detail::fail(error, "lightweight mutex has no guest ID");
+  const auto control = mutex.lv2_control.load();
+  State state{ObjectKind::lwmutex, id, {}};
+  detail::word(state, "exists", mutex.exists.load());
+  detail::word(state, "protocol", static_cast<std::uint32_t>(mutex.protocol));
+  detail::word(state, "control", mutex.control.addr());
+  detail::word(state, "name", static_cast<std::uint64_t>(mutex.name));
+  detail::word(state, "lwcond_waiters", static_cast<std::uint64_t>(
+      static_cast<std::int64_t>(mutex.lwcond_waiters.load())));
+  detail::word(state, "signaled", static_cast<std::uint64_t>(
+      static_cast<std::int64_t>(control.signaled)));
+  // control.reserved is native reserved storage, never a semantic field.
+  // The control pointer is a guest address. Its contents belong to the RAM
+  // witness; this function does not read guest memory or acquire native locks.
+  if (!refs.append_waiters(state, control.sq, error)) return false;
+  output = std::move(state);
+  error.clear();
+  return true;
+}
+
+template <typename NativeLwCond>
+bool capture_lwcond(std::uint32_t id, const NativeLwCond& condition,
+                    const References& refs, State& output, std::string& error) {
+  if (!id) return detail::fail(error, "lightweight condition has no guest ID");
+  if (!refs.known_lwmutex_id(condition.lwid))
+    return detail::fail(error, "lightweight condition mutex is not a known guest ID");
+  State state{ObjectKind::lwcond, id, {}};
+  detail::word(state, "exists", condition.exists.load());
+  detail::word(state, "protocol", static_cast<std::uint32_t>(condition.protocol));
+  detail::word(state, "control", condition.control.addr());
+  detail::word(state, "name", static_cast<std::uint64_t>(condition.name));
+  detail::word(state, "lwmutex", condition.lwid);
+  detail::word(state, "lwmutex_waiters", static_cast<std::uint64_t>(
+      static_cast<std::int64_t>(condition.lwmutex_waiters.load())));
+  if (!refs.append_waiters(state, condition.sq, error)) return false;
+  output = std::move(state);
+  error.clear();
+  return true;
+}
+
+template <typename NativePort>
+bool capture_event_port(std::uint32_t id, const NativePort& port,
+                        const References& refs, State& output, std::string& error) {
+  if (!id) return detail::fail(error, "event port has no guest ID");
+  if (port.type != 1 && port.type != 3)
+    return detail::fail(error, "unknown event port type");
+  std::uint32_t queue_id = 0;
+  if (port.queue.get() && !refs.event_queue_id(port.queue.get(), queue_id))
+    return detail::fail(error, "event port queue is not a known guest reference");
+  State state{ObjectKind::event_port, id, {}};
+  detail::word(state, "exists", port.exists.load());
+  detail::word(state, "type", static_cast<std::uint32_t>(port.type));
+  detail::word(state, "name", port.name);
+  detail::word(state, "is_busy", port.is_busy.load());
+  detail::word(state, "queue", queue_id);
   output = std::move(state);
   error.clear();
   return true;

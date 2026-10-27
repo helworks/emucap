@@ -64,7 +64,8 @@ if result.returncode:
 subprocess.run([str(out / 'native-kernel')], check=True)
 print('rpcs3_kernel_native: actual headers/constructor/ABI flags at pin', pin)
 print('native event constructor SHA256', hashlib.sha256(constructor.encode()).hexdigest())
-for path in ['sys_sync.h', 'sys_mutex.h', 'sys_semaphore.h', 'sys_event.h', 'sys_timer.h']:
+for path in ['sys_sync.h', 'sys_mutex.h', 'sys_semaphore.h', 'sys_event.h', 'sys_timer.h',
+             'sys_lwmutex.h', 'sys_lwcond.h']:
     native = source / 'rpcs3/Emu/Cell/lv2' / path
     print('native header SHA256', path, hashlib.sha256(native.read_bytes()).hexdigest())
 PY

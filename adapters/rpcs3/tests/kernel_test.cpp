@@ -4,6 +4,8 @@
 #include "Emu/Cell/lv2/sys_semaphore.h"
 #include "Emu/Cell/lv2/sys_event.h"
 #include "Emu/Cell/lv2/sys_timer.h"
+#include "Emu/Cell/lv2/sys_lwmutex.h"
+#include "Emu/Cell/lv2/sys_lwcond.h"
 #endif
 #include "emucap_rpcs3_kernel.h"
 
@@ -72,12 +74,40 @@ struct Timer : Base {
   std::uint64_t source, data1, data2; // Deliberately uninitialized without a port, like native.
   Atomic<std::uint64_t> expire{0}, period{0};
 };
+struct GuestPtr { std::uint32_t value; std::uint32_t addr() const { return value; } };
+struct LwMutex : Base {
+  const std::uint32_t protocol = 1;
+  const GuestPtr control{0x30000};
+  const std::uint64_t name = 0x1234;
+  Atomic<std::int32_t> lwcond_waiters{0};
+  struct Control { std::int32_t signaled{}; std::uint32_t reserved{}; Ppu* sq{}; };
+  Atomic<Control> lv2_control{};
+};
+struct LwCond : Base {
+  const std::uint64_t name = 0x5678;
+  const std::uint32_t lwid = 0x95000100, protocol = 1;
+  GuestPtr control{0x30020};
+  Ppu* sq{};
+  Atomic<std::int32_t> lwmutex_waiters{0};
+};
+struct Port : Base {
+  const std::int32_t type;
+  const std::uint64_t name;
+  Atomic<std::uint64_t> is_busy{0};
+  std::shared_ptr<Queue> queue;
+  Port(std::int32_t t, std::uint64_t n) : type(t), name(n) {}
+};
+auto lwmutex() { return LwMutex{}; }
+auto lwcond() { return LwCond{}; }
 auto queue(std::uint32_t id) { return std::make_shared<Queue>(id); }
 #else
 using Mutex = lv2_mutex;
 using Semaphore = lv2_sema;
 using Queue = lv2_event_queue;
 using Timer = lv2_timer;
+using Port = lv2_event_port;
+auto lwmutex() { return lv2_lwmutex(1, vm::ptr<sys_lwmutex_t>::make(0x30000), 0x1234); }
+auto lwcond() { return lv2_lwcond(0x5678, 0x95000100, 1, vm::ptr<sys_lwcond_t>::make(0x30020)); }
 auto queue(std::uint32_t id) {
   id_manager::g_id = id;
   return stx::make_shared<Queue>(1, 1, 8, 9, 10);
@@ -228,6 +258,64 @@ void run() {
   success(k::capture_timer(0x11000200, disconnected, refs, changed, error), error);
   check(word(changed, "port") == 0 && word(changed, "payload.present") == 0,
         "uninitialized disconnected payload is not read");
+
+  // Lightweight synchronization control addresses are guest addresses; their
+  // pointed-to structures are covered by RAM, not dereferenced by this capture.
+  auto light = lwmutex();
+  auto light_control = light.lv2_control.load();
+  light_control.signaled = -2;
+  light_control.reserved = 0xdeadbeef;
+  point(light_control.sq, &first);
+  light.lv2_control = light_control;
+  light.lwcond_waiters = -3;
+  success(refs.add_lwmutex(0x95000100, light, error), error);
+  k::State light_state;
+  success(k::capture_lwmutex(0x95000100, light, refs, light_state, error), error);
+  check(word(light_state, "control") == 0x30000 && word(light_state, "waiter.1") == p1_id &&
+        word(light_state, "signaled") == static_cast<std::uint64_t>(std::int64_t{-2}) &&
+        word(light_state, "lwcond_waiters") == static_cast<std::uint64_t>(std::int64_t{-3}),
+        "lightweight mutex keeps signed state, guest address and queue order");
+  light_control.reserved ^= 1;
+  light.lv2_control = light_control;
+  k::State light_repeat;
+  success(k::capture_lwmutex(0x95000100, light, refs, light_repeat, error), error);
+  check(equal(light_state, light_repeat), "reserved lightweight mutex storage excluded");
+  light.lwcond_waiters = -4;
+  success(k::capture_lwmutex(0x95000100, light, refs, light_repeat, error), error);
+  check(!equal(light_state, light_repeat), "lightweight condition waiter count affects witness");
+  auto condition = lwcond();
+  point(condition.sq, &second);
+  condition.lwmutex_waiters = -5;
+  k::State condition_state;
+  success(k::capture_lwcond(0x97000100, condition, refs, condition_state, error), error);
+  check(word(condition_state, "lwmutex") == 0x95000100 && word(condition_state, "control") == 0x30020 &&
+        word(condition_state, "waiter.0") == p1_id &&
+        word(condition_state, "lwmutex_waiters") == static_cast<std::uint64_t>(std::int64_t{-5}),
+        "lightweight condition includes linked mutex, guest address and native waiter state");
+  k::State stable_condition = condition_state;
+  k::References no_light;
+  check(!k::capture_lwcond(0x97000100, condition, no_light, stable_condition, error) &&
+        equal(stable_condition, condition_state), "unknown lightweight mutex rejected atomically");
+  Port port(1, 0x1122334455667788ull), relocated_port(1, 0x1122334455667788ull);
+  port.queue = q; relocated_port.queue = rq;
+  port.is_busy = relocated_port.is_busy = 2;
+  k::State port_state, port_repeat;
+  success(k::capture_event_port(0x0e000100, port, refs, port_state, error), error);
+  success(k::capture_event_port(0x0e000100, relocated_port, relocated, port_repeat, error), error);
+  check(equal(port_state, port_repeat) && word(port_state, "queue") == q->id &&
+        word(port_state, "is_busy") == 2, "event port uses pinned guest queue ID and full sender count");
+  port.is_busy = 3;
+  success(k::capture_event_port(0x0e000100, port, refs, port_repeat, error), error);
+  check(!equal(port_state, port_repeat), "event sender count perturbation detected");
+  port_repeat = port_state;
+  check(!k::capture_event_port(0x0e000100, port, no_light, port_repeat, error) &&
+        equal(port_state, port_repeat), "unresolved event port queue rejected atomically");
+  Port unconnected(3, 9);
+  success(k::capture_event_port(0x0e000200, unconnected, refs, port_repeat, error), error);
+  check(word(port_repeat, "queue") == 0, "disconnected IPC port is explicit");
+  Port invalid_port(2, 0);
+  check(!k::capture_event_port(0x0e000300, invalid_port, refs, port_repeat, error),
+        "unknown port type rejected");
 
   k::State sentinel = original;
   auto reject = [&](bool ok) {
