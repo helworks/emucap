@@ -741,15 +741,32 @@ pub fn capture_process(pid: u32) -> ProcessIdentity {
 }
 
 pub fn process_state(process: &ProcessIdentity) -> ProcessState {
-    if !crate::launch::process_alive(process.pid) || crate::launch::process_is_zombie(process.pid) {
+    process_state_observed(
+        process,
+        || crate::launch::process_alive(process.pid),
+        || crate::launch::process_is_zombie(process.pid),
+        |expected| process_start_identity_matches(process.pid, expected),
+    )
+}
+
+fn process_state_observed(
+    process: &ProcessIdentity,
+    mut alive: impl FnMut() -> bool,
+    mut zombie: impl FnMut() -> bool,
+    identity_matches: impl FnOnce(&str) -> Option<bool>,
+) -> ProcessState {
+    if !alive() || zombie() {
         return ProcessState::Exited;
     }
     let Some(expected) = process.start_identity.as_deref() else {
         return ProcessState::Unknown;
     };
-    match process_start_identity_matches(process.pid, expected) {
+    match identity_matches(expected) {
         Some(true) => ProcessState::Alive,
         Some(false) => ProcessState::Exited,
+        // A reaper can remove the process between the first probe and the identity read.
+        // Confirm that terminal state; an unreadable identity of a live process stays unknown.
+        None if !alive() || zombie() => ProcessState::Exited,
         None => ProcessState::Unknown,
     }
 }

@@ -217,6 +217,31 @@ fn process_state_requires_matching_start_identity() {
     assert_eq!(process_state(&unknown), ProcessState::Unknown);
 }
 
+#[test]
+fn process_state_rechecks_exit_after_an_identity_read_races_with_reaping() {
+    let process = ProcessIdentity {
+        pid: 123,
+        start_identity: Some("owned-start".into()),
+    };
+    let running = std::cell::Cell::new(true);
+    let state = process_state_observed(&process, || running.get(), || false, |_| {
+        running.set(false); // Reaped after the first liveness and zombie probes.
+        None
+    });
+    assert_eq!(state, ProcessState::Exited);
+
+    let zombie = std::cell::Cell::new(false);
+    let state = process_state_observed(&process, || true, || zombie.get(), |_| {
+        zombie.set(true); // Exited but not yet reaped during identity lookup.
+        None
+    });
+    assert_eq!(state, ProcessState::Exited);
+    assert_eq!(
+        process_state_observed(&process, || true, || false, |_| None),
+        ProcessState::Unknown
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn exited_unreaped_child_is_not_an_unknown_termination_target() {
