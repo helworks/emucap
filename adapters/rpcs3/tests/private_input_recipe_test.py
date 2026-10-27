@@ -79,5 +79,31 @@ class RecipeTests(unittest.TestCase):
         before=self.snapshot()
         with self.assertRaises(SystemExit):recipe.apply(SOURCE,alias)
         self.assertEqual(before,self.snapshot())
+    def test_bootstrap_before_backup_seal_and_actual_worker_join(self):
+        self.invoke()
+        system=(self.root/'rpcs3/Emu/System.cpp').read_text()
+        select=system.index('native_input_profile::select_before_backup_v1')
+        backup=system.index('// Backup config',select)
+        seal=system.index('native_profile::seal_resolved_before_fxo',backup)
+        confirm=system.index('native_input_profile::confirm_static_seal_v1',seal)
+        self.assertLess(select,backup);self.assertLess(backup,seal);self.assertLess(seal,confirm)
+        self.assertIn('return game_boot_result::currently_restricted;',system[select:backup])
+        self.assertIn('m_config_mode != cfg_mode::config_override',system[select-400:select])
+        main=(self.root/'rpcs3/main_application.cpp').read_text()
+        creator=main.index('CreatorV1 emucap_input_creator;')
+        finish=main.index('finish_birth_v1(*emucap_input_actual)',creator)
+        self.assertLess(finish,main.index('qt_events_aware_op',creator))
+        save=system[system.index('void Emulator::SaveSettings('):]
+        self.assertLess(save.index('ConfigWriterV1'),save.index('fs::pending_file'))
+        audio=(self.root/'rpcs3/Emu/Audio/audio_utils.cpp').read_text()
+        volume=audio[audio.index('void change_volume('):]
+        self.assertLess(volume.index('reject_external_v1'),volume.index('g_fxo->'))
+        self.assertLess(volume.index('reject_external_v1'),volume.index('g_cfg.audio.volume'))
+    def test_gyro_preserves_actual_disabled_return_before_writer_guard(self):
+        self.invoke()
+        gyro=(self.root/'rpcs3/Input/mouse_gyro_handler.cpp').read_text()
+        body=gyro[gyro.index('void mouse_gyro_handler::handle_event('):gyro.index('void mouse_gyro_handler::apply_gyro(')]
+        self.assertLess(body.index('if (!m_enabled)'),body.index('reject_external_v1'))
+        self.assertLess(body.index('reject_external_v1'),body.index('switch (ev->type())'))
 
 if __name__=='__main__':unittest.main()

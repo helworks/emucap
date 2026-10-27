@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Private opt-in input birth overlay. Never installs/builds/promotes admission."""
 from pathlib import Path
-import argparse,hashlib,json,subprocess
+import argparse,hashlib,importlib.util,json,re,subprocess
 from overlay_files import TemporaryOverlay
 
 PIN='2d103407f8715a4feff64012bd2d195878965822'
 TARGETS=tuple(map(Path,('rpcs3/Input/pad_thread.h','rpcs3/Input/mouse_gyro_handler.h',
     'rpcs3/Input/pad_thread.cpp','rpcs3/Input/mouse_gyro_handler.cpp',
-    'rpcs3/main_application.cpp','rpcs3/Emu/Cell/Modules/cellPad.cpp')))
+    'rpcs3/main_application.cpp','rpcs3/Emu/Cell/Modules/cellPad.cpp','rpcs3/Emu/System.cpp',
+    'rpcs3/Emu/Audio/audio_utils.cpp')))
 MANIFEST=Path('private-input-manifest.json')
 HEADERS={
     'rpcs3/Emu/Io/pad_types.h':'b4c0cb3532420028f4c332ce60ca29ed0ec0bc6cf915e65594fd7f142fc013a0',
@@ -75,15 +76,28 @@ def transform(relative,text,original):
             ('void mouse_gyro_handler::clear()','gyro-clear'),
             ('bool mouse_gyro_handler::toggle_enabled()','gyro-toggle'),
             ('void mouse_gyro_handler::set_enabled(bool enabled)','gyro-enable'),
-            ('void mouse_gyro_handler::handle_event(QEvent* ev, const QWindow& win)','gyro-event'),
             ('void mouse_gyro_handler::apply_gyro(const std::shared_ptr<Pad>& pad)','gyro-apply')]:
             text=guard(text,signature+'\n{\n',tag)
+        # Preserve Native's genuine no-effect disabled path. Any enabled
+        # dispatch still rejects before event decoding or the first store.
+        disabled='void mouse_gyro_handler::handle_event(QEvent* ev, const QWindow& win)\n{\n\tif (!m_enabled)\n\t\treturn;\n'
+        text=insert(text,disabled,'\t'+NAMESPACE+'reject_external_v1("gyro-event");\n','gyro-event')
     elif relative.name=='main_application.cpp':
         text=insert(text,'\tg_emu_callbacks.init_pad_handler = [this](std::string_view title_id)\n\t{\n',
             '\t\t'+NAMESPACE+'CreatorV1 emucap_input_creator;\n','creator')
         old='>>(get_thread(), m_game_window, title_id));'
         new='>>('+NAMESPACE+'requested() ? nullptr : get_thread(), '+NAMESPACE+'requested() ? nullptr : m_game_window, title_id)); // EMUCAP_PRIVATE_INPUT:qt-args'
         text=change(text,old,new,'qt-args')
+        if '// EMUCAP_PRIVATE_INPUT:join' not in text:
+            calls=list(re.finditer(r'^\t\tensure\([^\n]*init<named_thread<pad_thread>>[^\n]*\);[^\n]*$',text,re.M))
+            if len(calls)!=1:raise SystemExit('unknown actual Pad creator call')
+            call=calls[0].group()
+            replacement=call.replace('\t\tensure(','\t\tauto* emucap_input_actual = ensure(',1)
+            replacement+='\n\t\t'+NAMESPACE+'finish_birth_v1(*emucap_input_actual); // EMUCAP_PRIVATE_INPUT:join'
+            text=text[:calls[0].start()]+replacement+text[calls[0].end():]
+        for callback,tag in (('update_emu_settings','settings-update'),('save_emu_settings','settings-save')):
+            text=insert(text,'\tg_emu_callbacks.'+callback+' = [this]()\n\t{\n',
+                '\t\t'+NAMESPACE+'reject_external_v1("'+tag+'");\n',tag)
         text=insert(text,'\tg_emu_callbacks.init_kb_handler = [this]()\n\t{\n',
             '\t\tif ('+NAMESPACE+'requested() && g_cfg.io.keyboard.get() != keyboard_handler::null)\n'
             '\t\t\t'+NAMESPACE+'reject_external_v1("physical keyboard creator");\n','keyboard-creator')
@@ -96,6 +110,44 @@ def transform(relative,text,original):
             ('error_code cellPadSetPortSetting(u32 port_no, u32 port_setting)',
              'port_setting & CELL_PAD_SETTING_SENSOR_ON','sensor-setting')]:
             text=insert(text,signature+'\n{\n','\tif ('+NAMESPACE+'requested() && ('+condition+')) return CELL_PAD_ERROR_UNSUPPORTED_GAMEPAD;\n',tag)
+    elif relative.name=='System.cpp':
+        # Compose the real static seal in memory when this recipe is exercised
+        # alone. All targets still pass preflight before the single commit.
+        spec=importlib.util.spec_from_file_location('private_static_seams',Path(__file__).with_name('apply-static-profile-hooks.py'))
+        static=importlib.util.module_from_spec(spec);spec.loader.exec_module(static)
+        if static.INCLUDE not in text:
+            anchor='#include "native_input_profile.h" // EMUCAP_PRIVATE_INPUT:include\n'
+            text=text.replace(anchor,anchor+static.INCLUDE,1)
+        for old,new in ((static.OLD,static.NEW),(static.RESTORE,static.RESTORE_NEW),(static.DIRECTORY,static.DIRECTORY_NEW)):
+            if new not in text:
+                if text.count(old)!=1:raise SystemExit('unknown static/input System seam')
+                text=text.replace(old,new,1)
+        select='''            if (emucap_rpcs3::native_input_profile::requested()) {
+                std::string error;
+                if (m_config_mode != cfg_mode::config_override ||
+                    !emucap_rpcs3::native_input_profile::select_before_backup_v1(error)) {
+                    sys_log.error("Private input rejects boot before birth: %s", error);
+                    return game_boot_result::currently_restricted;
+                }
+            } // EMUCAP_PRIVATE_INPUT:select
+'''
+        text=change(text,static.OLD,select+static.OLD,'select')
+        end='            } // EMUCAP_STATIC_PROFILE_SEAL\n'
+        confirm='''            if (emucap_rpcs3::native_input_profile::requested()) {
+                std::string error;
+                if (!emucap_rpcs3::native_input_profile::confirm_static_seal_v1(error)) {
+                    sys_log.error("Private input rejects static seal before birth: %s", error);
+                    return game_boot_result::currently_restricted;
+                }
+            } // EMUCAP_PRIVATE_INPUT:confirmed
+'''
+        text=change(text,end,end+confirm,'confirmed')
+        text=insert(text,'void Emulator::SaveSettings(std::string_view settings, const std::string& title_id)\n{\n',
+            '\t'+NAMESPACE+'ConfigWriterV1 emucap_input_config_writer;\n','save-settings')
+    elif relative.name=='audio_utils.cpp':
+        for name,signature in (('volume','\tvoid change_volume(s32 delta)\n\t{\n'),
+                               ('mute','\tvoid toggle_mute()\n\t{\n')):
+            text=insert(text,signature,'\t\t'+NAMESPACE+'reject_external_v1("audio-'+name+'");\n','audio-'+name)
     return text
 
 def apply(source,destination):
