@@ -60,6 +60,17 @@ This profile requires a single RSX owner, atomic FIFO fetch and zero driver
 wake delay. An unresolved label rejects before the native host wait. General
 GPU waits, flip handlers, Vulkan/menu, complete witnesses and replay remain open.
 
+The same binary also renders the Helengine menu with Vulkan. Two fresh processes
+agree on every returned state field and PNG at entry and frames 1, 2 and 60;
+three frozen replies and images remain identical at each checkpoint. Frames 2
+and 60 visibly contain the complete menu. The RAM observer reads every byte of
+all 67964 allocated VM pages without masks, and the CPU observer covers all three
+architectural CPUs after boot; their reported values are 64-bit FNV observations,
+not raw byte witnesses. Both runs stop normally and all eight trace errors are
+empty. The diagnostic receipt is `rpcs3-rsx-menu-observe-real2-receipt.json` in the
+workspace evidence directory. Complete GPU/device admission, state restore and
+replay remain unproven; the observed menu does not enable those capabilities.
+
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
 actual delegated lease. VBlank preflight retains context, IDM and queue locks
