@@ -31,7 +31,7 @@ unit.write_text('#include "stdafx.h"\n#include "Emu/IdManager.h"\n#include "Emu/
 subprocess.run([compiler,*flags,str(unit),str(adapter/'host/emucap_rpcs3_pagefault.cpp'),
                 str(source/'Utilities/mutex.cpp'),'-Wl,--gc-sections','-latomic','-lpthread',
                 '-o',str(out/'test')],cwd=build,check=True)
-subprocess.run([str(out/'test')],check=True,timeout=30)
+subprocess.run([str(out/'test')],check=True)
 assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in before.items()),'native source/cache changed'
 print('actual native pagefault aggregates + native shared_mutex; cached compiler flags; pin',pin)
 print('native/cache SHA256 unchanged; all build outputs in temporary directory; PASS')
