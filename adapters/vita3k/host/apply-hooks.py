@@ -3,6 +3,8 @@ from pathlib import Path
 
 def edit(rel, old, new):
     p = Path(rel); t = p.read_text()
+    if new in t: return
+    if rel in ("vita3k/display/src/display.cpp", "vita3k/ctrl/src/ctrl.cpp") and "emucap_vita::scheduler().enabled()" in t: return
     assert t.count(old) == 1, (rel, old[:60])
     p.write_text(t.replace(old, new))
 
@@ -40,7 +42,8 @@ edit("vita3k/sdl-frontend/src/session.cpp",
      "    emucap_vita3k_start(emuenv);\n")
 p = Path("vita3k/sdl-frontend/src/session.cpp"); t = p.read_text()
 first_include = t.index("#include")
-p.write_text(t[:first_include] + '#include "emucap_vita3k.h"\n' + t[first_include:])
+if '#include "emucap_vita3k.h"' not in t:
+    p.write_text(t[:first_include] + '#include "emucap_vita3k.h"\n' + t[first_include:])
 p = Path("vita3k/ctrl/src/ctrl.cpp"); t = p.read_text()
 if "#include <atomic>" not in t:
     first_include = t.index("#include")

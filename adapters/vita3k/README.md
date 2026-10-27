@@ -1,38 +1,86 @@
-# emucap: Vita3K (PlayStation Vita) producer
+# Vita3K deterministic continuation adapter
 
-The pinned Vita3K (`upstream.lock`) is built with emucap hooks in its SDL frontend. The producer
-from `adapters/_common/emucap_producer` runs inside Vita3K and serves the control wire itself.
-`emucap-vita3k-host` is a wrapper that prepares a generation-owned profile and starts Vita3K.
+The pinned Vita3K `92bda548f3aa0691102471a72725587e00676383` uses Dynarmic and the SDL
+frontend. The managed wrapper enables cooperative guest scheduling, controlled start, and
+validated restart save/load by default. The supplied Helengine VPK passed native producer-wire
+and MCP replay proofs, including two loads and independent-process continuation in each path.
 
 ## Build
 
+Reuse the prepared cache through the parent-owned bounded Linux runner:
+
 ```bash
-adapters/vita3k/build.sh             # EMUCAP_VITA3K_SRC=<recursive checkout> reuses local objects
+bash /home/helena/dev/helworks-emu/harness/continuation/linux-run.sh vita-build \
+  bash adapters/vita3k/build.sh
 ```
 
-`host/apply-hooks.py` edits the work tree only:
+`build.sh` preserves an already prepared checkout at the exact source pin. Set
+`EMUCAP_VITA3K_CLEAN=1` only to deliberately recreate the prepared source. Default build jobs: 2.
+The adapter owns all hooks and payload helpers; the ignored `work/Vita3K` receives their copies.
+Hook application is exact and idempotent, including file timestamps, against the pinned source.
 
-- `display/src/display.cpp`: the vblank thread calls `g_emucap_vblank_hook` once per emulated
-  vblank, outside the display locks.
-- `ctrl/src/ctrl.cpp`: port 1 buttons are replaced by the held emucap buttons while engaged.
-- `sdl-frontend`: the producer starts with the session; `FrameHost::swap_buffers` reads the
-  presented OpenGL frame back before each swap.
-- `cmake/qt6.cmake`: the Qt minimum is lowered from 6.11 to 6.10 (Ubuntu 26.04's Qt). Upstream
-  raised it in a CI overhaul; nothing built here needs 6.11.
+## Machine profile
 
-## Machine files
+`EMUCAP_VITA3K_PREF` names the operator's preference tree containing `os0/`, `vs0/`, `ux0/`, etc.
+The wrapper copies it into each generation and each replay restart. It uses software-compatible
+OpenGL, SDL dummy audio, UTC, and disables host-timed shader/performance overlays. Original
+firmware/content/profile files are not modified or distributed.
 
-`EMUCAP_VITA3K_PREF` names the operator's Vita3K preference directory (the one holding `os0/`,
-`vs0/`, `ux0/` ... as Vita3K installs firmware and apps). The wrapper copies it into the launch
-generation, so the source is never modified. Nothing is distributed.
+The following defaults are installed in the managed wrapper:
 
-## Behaviour
+- `EMUCAP_VITA3K_DETERMINISTIC=1`: cooperative scheduler and controlled entry.
+- `EMUCAP_VITA3K_REPLAY_EXPERIMENTAL=1`: save/load. The historical variable name remains a
+  compatibility/debug switch; normal managed launches need no experimental environment override.
 
-- Needs an X display (Xvfb works); OpenGL renderer.
-- `step` counts emulated vblanks. A frozen stop parks the vblank thread and pauses every guest
-  kernel thread (`KernelState::pause_threads`). Guest threads run on host threads between
-  vblanks, so frame contents are not repeatable; there are no savestates and no controlled start.
-- Buttons: `cross circle square triangle select start up right down left l r`, port 0.
-- Memory: `user`, the 32-bit guest address space; only allocated pages are readable or writable.
-- `get_state` reports the lowest-id kernel thread's registers and the thread count.
-- `screenshot` is the last presented frame (960x544 window).
+Setting either variable to `0` explicitly opts out of its feature. Legacy scheduling is
+nonrepeatable and has no controlled start or restart states.
+
+## Execution and state
+
+One guest owner covers Dynarmic execution and HLE, with Vita priority and stable turn/UID ties.
+Blocking guest waits release all recursive ownership; deadlines and timers use virtual time.
+Dynarmic instruction ticks and idle deadline advancement drive the guest clock. Vblank follows
+an absolute rational 60-Hz schedule. GPU batches acknowledge completion before guest execution
+continues; GXM callbacks are enrolled by their submitting guest and use the callback thread's
+actual end event. Audio is a timed null sink. RTC, per-UID RNG and filesystem metadata use the
+reproducible machine profile. No host deadline supplies a guest completion result.
+
+Native GXM context/program/patcher/sync/render-target payloads live in typed host-side storage
+keyed by their original guest handles. Native command records also live outside guest RAM.
+Actual guest byte reads and the allocated-RAM witness remain unchanged and unmasked.
+
+The controlled entry precedes every library `module_start` and main guest instruction. `step`
+counts virtual vblanks. `get_state` reports every thread's ARM GPRs, 64 VFP words, CPSR/FPSCR and
+TPIDRURW/TPIDRURO, retaining the lowest-ID thread's `cpu.*` aliases. The `user` memory region is
+limited to allocated guest pages; the protected null guard is rejected. Readback tickets
+acknowledge actual OpenGL images, including black frames. Inputs are controller port 0:
+`cross circle square triangle select start up right down left l r`.
+
+Savestates are restart journals of held input and public memory mutations. Load execs a fresh
+process/profile, replays real guest events, then validates all accessible allocated RAM, every
+ARM/VFP/TLS context, guest time, held input and image before returning success. Replay takes as
+long as that guest prefix requires. A witness mismatch exits 70 before a successful load reply.
+
+## Verification
+
+`tests/run.sh` covers scheduler priority/ties/waits/recursive ownership, replay payload rejection,
+protected-null-page memory scans, native opaque-handle lifetime and const/nonconst aliasing,
+and fresh pinned-source hook application with byte/mtime idempotence.
+
+The Linux proof suite uses direct Xvfb display-fd readiness and actual terminal guest events:
+
+```bash
+bash /home/helena/dev/helworks-emu/harness/continuation/linux-run.sh vita-suite \
+  bash /home/helena/dev/helworks-emu/harness/continuation/vita-run.sh \
+  bash /home/helena/dev/helworks-emu/harness/continuation/vita-proof-suite.sh UNIQUE_TAG
+```
+
+The suite enables default save/load only after two strict native loads and an independent native
+load have passed, then checks two MCP loads, independent MCP continuation, and a deliberately
+corrupted expected witness. `vita-verify-evidence.py TAG` independently SHA-256s every captured
+allocation byte and compares CPU/image/clock/input across all six successful restores.
+
+Current evidence and coverage limits: `emucap-reports/vita-parallel.md`. These proofs cover the
+supplied Helengine game/profile on Linux software OpenGL; they do not establish all-game or
+cross-platform determinism. Deferred GXM, thread teardown/reclamation and external devices
+remain outside this fixture's coverage.

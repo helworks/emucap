@@ -21,6 +21,13 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$CONTENT" ] || { echo "--rom is required" >&2; exit 2; }
 HOME_DIR="${EMUCAP_GENERATION_HOME:-$PWD}"
+export EMUCAP_VITA3K_WRAPPER="$HERE/emucap-vita3k-host"
+export EMUCAP_VITA3K_BASE_HOME="${EMUCAP_VITA3K_BASE_HOME:-$HOME_DIR}"
+# Controlled guest scheduling is the managed default; legacy mode is an explicit debug opt-out.
+export EMUCAP_VITA3K_DETERMINISTIC="${EMUCAP_VITA3K_DETERMINISTIC:-1}"
+# Strict replay validation passed; the old variable name remains a debug compatibility switch.
+export EMUCAP_VITA3K_REPLAY_EXPERIMENTAL="${EMUCAP_VITA3K_REPLAY_EXPERIMENTAL:-1}"
+if [ "$EMUCAP_VITA3K_DETERMINISTIC" = 1 ]; then export TZ=UTC; fi
 PREF_SRC="${EMUCAP_VITA3K_PREF:-}"
 [ -n "$PREF_SRC" ] && [ -d "$PREF_SRC" ] || {
   echo "EMUCAP_VITA3K_PREF must name the operator's Vita3K preference directory" >&2
@@ -39,6 +46,11 @@ backend-renderer: OpenGL
 initial-setup: true
 check-for-updates: false
 log-level: 2
+v-sync: false
+performance-overlay: false
+show-compile-shaders: false
+shader-cache: false
+file-loading-delay: 0
 EOF
 cd "$HOME_DIR"
 exec "$VITA3K" --frontend sdl --config-location "$HOME_DIR/config.yml" --load-config "$CONTENT"
