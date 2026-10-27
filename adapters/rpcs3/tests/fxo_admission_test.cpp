@@ -26,6 +26,11 @@ int main(int argc,char**) {
   for(auto name:{"socket_raw_logging<raw_bind>","socket_raw_logging<raw_select>","log_t","logged_t","last_reported_memory_stats"}) {
     census={name};check(a::admit(a::pin,census,{},7,error),"source-proven diagnostic only");
   }
+  for(auto name:{"putllc16_statistics_t","rchcnt_statistics_t","reduced_statistics_t","named_thread<ppu_syscall_usage>","named_thread<perf_monitor>"}) {
+    census={name};check(a::classify(name).kind==a::Kind::host_diagnostic&&a::admit(a::pin,census,{},7,error),"reviewed counters and logging workers have no guest consumers");
+  }
+  census={"named_thread<cpu_prof>"};proofs={{census[0],7,22,true}};
+  check(!a::admit(a::pin,census,proofs,7,error),"profiler with retained CPU references stays blocked without immutable-from-start disabled proof");
   for(auto name:{"socket_raw_logging<newtype>","id_manager::id_map<newtype>","named_thread<newtype>","new_idle_cache","ppu_linkage_info ",""}) {
     census={name};proofs={{name,7,11,true}};
     check(a::classify(name).kind==a::Kind::unknown&&!a::admit(a::pin,census,proofs,7,error),"unknown/default rejects even with receipt");
