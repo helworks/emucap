@@ -4,6 +4,7 @@
 #include "stdafx.h"
 #include "native_observe.h"
 #include "native_root.h"
+#include "native_fxo_lifetime.h"
 #include "native_scheduler.h"
 #include "native_resources.h"
 #include "native_lv2.h"
@@ -117,7 +118,28 @@ bool write_trace(const Partial& state, uint64_t tick, uint64_t actor, uint64_t s
   error.clear(); return true;
 }
 bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uint64_t generation, Partial& output, std::string& error) {
-  observation_guard::Guard<&::rsx::get_current_renderer> guard(generation,original_frozen);
+  // Must precede even the Guard/get_renderer access. The local token is first
+  // constructed and last destroyed, after all Native references/locks and IO.
+  native_fxo_lifetime::Reader fxo_reader;
+  const bool enrolled_lifetime=native_fxo_lifetime::enabled();
+  if(enrolled_lifetime&&!native_fxo_lifetime::try_read(fxo_reader,error))return false;
+  const auto retained=[&]{
+    if(enrolled_lifetime&&!fxo_reader.valid())return false;
+    bool allowed=false;
+#if defined(__cpp_exceptions)
+    try {
+#endif
+      allowed=original_frozen();
+#if defined(__cpp_exceptions)
+    } catch(...) {
+      if(enrolled_lifetime)(void)fxo_reader.valid();
+      throw;
+    }
+#endif
+    const bool still_retained=!enrolled_lifetime||fxo_reader.valid();
+    return allowed&&still_retained;
+  };
+  observation_guard::Guard<&::rsx::get_current_renderer> guard(generation,retained);
   const auto frozen=[&]{return guard.check(error);};
   if (!frozen()) return false;
   Partial result;

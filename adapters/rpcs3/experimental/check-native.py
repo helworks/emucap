@@ -26,9 +26,11 @@ static_profile = '--static-profile' in sys.argv
 own_fields = '--own-fields' in sys.argv
 hle_commands = '--hle-vblank' in sys.argv
 rsx_turns = '--rsx-turns' in sys.argv
+fxo_lifetime = '--fxo-lifetime' in sys.argv
 assert not own_fields or static_profile, 'own-fields requires the private static birth profile'
 assert not hle_commands or static_profile, 'HLE commands require the private static birth profile'
 assert not rsx_turns or hle_commands, 'RSX turns require the private HLE/static profile'
+assert not fxo_lifetime or rsx_turns, 'FXO lifecycle testing requires the private static/HLE/RSX profile'
 def digest(path):
     key = str(path)
     if key not in header_hashes:
@@ -78,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     subprocess.run(['python3', str(adapter / 'experimental/apply-rsxaudio-hooks.py'),
                     str(adapter / 'work/rpcs3'), str(overlay)], check=True)
     for original in (adapter / 'work/rpcs3/Utilities').rglob('*'):
-        if original.suffix not in ('.h', '.hpp', '.inl'): continue
+        if original.suffix not in ('.h', '.hpp', '.inl', '.inc', '.glsl'): continue
         destination = overlay / original.relative_to(adapter / 'work/rpcs3')
         if not destination.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # subtrees. Keep one physical header identity for the complete native header
     # closure; libraries/build inputs remain read-only and are never rebuilt.
     for original in (adapter / 'work/rpcs3/rpcs3').rglob('*'):
-        if original.suffix not in ('.h', '.hpp', '.inl'): continue
+        if original.suffix not in ('.h', '.hpp', '.inl', '.inc', '.glsl'): continue
         destination = overlay / original.relative_to(adapter / 'work/rpcs3')
         if not destination.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -96,7 +98,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # parents. Complete this header subtree so those routes cannot re-enter the
     # original physical headers beside our patched pragma-once definitions.
     for original in (adapter / 'work/rpcs3/rpcs3/Emu/RSX').rglob('*'):
-        if original.suffix not in ('.h', '.hpp', '.inl'): continue
+        if original.suffix not in ('.h', '.hpp', '.inl', '.inc', '.glsl'): continue
         destination = overlay / 'rpcs3' / original.relative_to(adapter / 'work/rpcs3/rpcs3')
         if not destination.exists():
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -163,12 +165,24 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         subprocess.run(['python3',str(adapter/'experimental/apply-fifo-state-hooks.py'),
                         str(adapter/'work/rpcs3'),str(overlay)],check=True)
         subprocess.run(['python3',str(adapter/'experimental/apply-rsx-turn-hooks.py'),str(overlay)],check=True)
+    fxo_manifest = None
+    if fxo_lifetime:
+        subprocess.run(['python3',str(adapter/'experimental/apply-fxo-lifetime-hooks.py'),
+                        str(adapter/'work/rpcs3'),str(overlay)],check=True)
+        fxo_manifest=json.loads((overlay/'fxo-lifetime-manifest.json').read_text())
+        assert not fxo_manifest['complete_hook_coverage'], 'lifecycle diagnostics cannot invent provider coverage'
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_root.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/admission_observer.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'host/emucap_rpcs3_diagnostic_identity.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_fxo_lifetime.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/fxo_lifecycle_gate.cpp', '/emucap/emucap_rpcs3.cpp')]
+    if fxo_manifest:
+        for unit in fxo_manifest['units']:
+            if unit['kind']=='translation_unit':
+                pairs.append((overlay/unit['path'],'/'+unit['path']))
     pairs += [(adapter / 'experimental/native_boundary.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_replay.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_resources.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -232,12 +246,12 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         (overlay/'hle-command-roots.json').write_text(json.dumps({'recompiled_callers':roots,'out_of_line_definitions':'Cell/PPUThread.cpp'},indent=2))
     # Fingerprint every generated header and its overlay generator. No runtime
     # path enters the signature, so temporary directory names do not force rebuild.
-    generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp')}
+    generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp', '.inl', '.inc', '.glsl')}
     # Adding the optional, uniquely named out-of-line sidecar header cannot
     # affect unrelated include resolution. Its actual users remain dependency
     # hashed; preserve the existing cache key for TUs which never include it.
-    stable_names=[p for p in generated if not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h','/native_root.h'))]
-    overlay_signature = b'native-overlay-v3' + json.dumps(sorted(stable_names)).encode()
+    stable_names=[p for p in generated if Path(p).suffix in ('.h','.hpp') and not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h','/native_root.h','/native_fxo_lifetime.h'))]
+    overlay_signature = b'native-overlay-v4-private-quote-first' + json.dumps(sorted(stable_names)).encode()
     # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
     # its final composed source once, never duplicate the same object at link.
     unique_pairs=[];seen_sources={}
@@ -259,8 +273,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         diagnostic_flag = '--trace-scheduler' in sys.argv and source.name == 'native_scheduler.cpp'
         static_flag = static_profile and source.name == 'native_observe.cpp'
         own_flag = own_fields and source.name == 'native_observe.cpp'
+        fxo_flag = fxo_lifetime and source.name == 'native_fxo_lifetime.cpp'
         signature = hashlib.sha256(entry['command'].encode() + source.read_bytes() +
-                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'')).hexdigest()
+                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'') + (b'fxo-hooks' if fxo_flag else b'')).hexdigest()
         reuse = False
         if output.exists() and metadata.exists():
             old = json.loads(metadata.read_text())
@@ -273,17 +288,28 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         for i, arg in enumerate(args):
             if arg == '-o': args[i + 1] = str(output)
             elif arg == '-c': args[i + 1] = str(source)
+        native_root = adapter / 'work/rpcs3'
+        original_parent = Path(entry['file']).parent
+        private_quotes = [headers]
+        if original_parent.is_relative_to(native_root):
+            private_quotes.append(overlay / original_parent.relative_to(native_root))
+        private_quotes += [overlay / 'rpcs3', overlay]
+        # Quoted includes search every -iquote BEFORE any -I directory. The
+        # original TU parent must therefore be the LAST fallback, or frontend
+        # roots pull a second physical util/atomic.hpp beside the private copy.
+        quote_args = [part for directory in dict.fromkeys(private_quotes)
+                      for part in ('-iquote', str(directory))]
         args[1:1] = ['-I' + str(overlay), '-I' + str(overlay / 'rpcs3'), '-I' + str(adapter / 'experimental'),
                      '-I' + str(adapter / 'host'),
                      '-I' + str(adapter / 'work/rpcs3/rpcs3/Emu/RSX'),
                      '-I' + str(adapter / 'work/rpcs3/rpcs3/Emu/RSX/NV47/FW'),
-                     '-iquote', str(headers),
-                     '-iquote', str(Path(entry['file']).parent)]
+                     *quote_args, '-iquote', str(original_parent)]
         dependencies = output.with_suffix('.d')
         args[1:1] = ['-MD', '-MF', str(dependencies)]
         if diagnostic_flag: args.insert(1, '-DEMUCAP_RPCS3_DIAGNOSTIC_TRACE=1')
         if static_flag: args.insert(1, '-DEMUCAP_RPCS3_STATIC_PROFILE=1')
         if own_flag: args.insert(1, '-DEMUCAP_RPCS3_OWN_FIELDS=1')
+        if fxo_flag: args.insert(1, '-DEMUCAP_RPCS3_FXO_LIFETIME_HOOKS=1')
         print('compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
         assert output.stat().st_size > 0
