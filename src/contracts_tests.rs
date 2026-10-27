@@ -741,6 +741,7 @@ fn xenia_producer_advertisement() {
     let exceptions = [
         "xenia.execution.instruction-step-absent",
         "xenia.input-hold.port-zero-only",
+        "xenia.state-load.external-media",
     ];
     let value = advertisement_value(&exceptions);
     let ad = ContractAdvertisement::Reported(serde_json::from_value(value).unwrap());
@@ -758,6 +759,8 @@ fn xenia_producer_advertisement() {
         "step",
         "set_input",
         "screenshot",
+        "save_state",
+        "load_state",
         "poll_events",
         "list_breakpoints",
         "clear_all_breakpoints",

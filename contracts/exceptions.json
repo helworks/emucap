@@ -1658,6 +1658,19 @@
       "verification": ["contract-test:xenia-producer-advertisement"]
     },
     {
+      "id": "xenia.state-load.external-media",
+      "feature": "state.load",
+      "kind": "evidence_constraint",
+      "targets": ["STATE.LOAD.MEDIA.1"],
+      "scope": {"adapter": "xenia", "systems": ["x360"]},
+      "activation": {"snapshot": "any"},
+      "constraints": {
+        "state.load.media_boundary": "current_content_preserved",
+        "state.load.content_check": "none"
+      },
+      "verification": ["contract-test:xenia-producer-advertisement"]
+    },
+    {
       "id": "xenia.input-hold.port-zero-only",
       "feature": "input.hold",
       "kind": "parameter_constraint",

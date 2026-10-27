@@ -36,21 +36,28 @@ None for an unencrypted homebrew `.xex`. Retail discs and packages are the opera
   KeTimeStampBundle host timer and the host-paced vblank thread are off; the vblank is raised at
   each swap. A guest write of `CP_RB_WPTR` waits until the command processor has executed the ring
   (or stalls in `WAIT_REG_MEM`). The main thread parks before its first instruction for
-  `start_frozen` (`pre_first_instruction`). Titles that run several guest threads at once are not
-  covered: guest threads still run on host threads.
+  `start_frozen` (`pre_first_instruction`). General scheduling of guest threads and asynchronous
+  device events remains open work; replay validation rejects divergent state.
 - `step` counts guest swaps on the command processor thread. In deterministic mode a frozen stop
   parks that thread at the swap while the kicking guest thread waits for it. Otherwise it parks
   the command processor and suspends every guest thread (Xenia's debugger pause, without pausing
   the audio system, whose `Pause()` waits on its worker), waiting for the global critical region
   with no time limit so the stop never leaves guest threads running.
-- No savestates. Xenia's experimental `Emulator::SaveToFile` captures each running guest thread
-  after `Processor::StepToGuestSafePoint`, which needs the stack walker, and
-  `StackWalker::Create` is unimplemented on POSIX (`cpu/stack_walker_posix.cc` returns null), so
-  the Linux build cannot capture thread state. Save and restore also pause the command processor
-  through its own thread, the thread a frozen stop parks.
+- In deterministic mode, savestates contain a replay log of buttons and physical/virtual memory
+  writes. Loading restarts Xenia in a fresh generation profile, replays the log and checks guest
+  memory, allocation/protection metadata, registers and virtual time before completing the load.
+  A divergent replay fails explicitly. The original title and external media must remain
+  available (`xenia.state-load.external-media`); the snapshot does not embed them.
+  Outside this mode savestates remain unavailable: the upstream capture requires a stack walker
+  that is unimplemented on POSIX, and pauses the command processor from its own thread.
 - Buttons: `a b x y up down left right start back lb rb ls rs guide` (XInput gamepad, user 0).
 - Memory: `main` is guest physical memory (512 MiB, batch reads); `vm` is the title's 32-bit
   virtual address space (committed pages only).
 - Registers: the main guest thread's `r0`-`r31`, `lr`, `ctr`, thread id and the guest thread count.
 - `screenshot` captures the guest output image of the last swap (Vulkan presenter capture).
 - emucap stops Xenia with SIGKILL and waits until the process is gone.
+
+The replay payload codec has a standalone regression test:
+`adapters/xenia/tests/test-replay.sh`.
+Protected memory reads and fresh restart profiles are covered by
+`sh adapters/xenia/tests/test-digest.sh` (Linux).

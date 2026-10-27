@@ -22,6 +22,8 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$CONTENT" ] || { echo "--rom is required" >&2; exit 2; }
 HOME_DIR="${EMUCAP_GENERATION_HOME:-$PWD}"
+export EMUCAP_XENIA_WRAPPER="$HERE/$(basename "$0")"
+export EMUCAP_XENIA_BASE_HOME="${EMUCAP_XENIA_BASE_HOME:-$HOME_DIR}"
 STORAGE="$HOME_DIR/xenia"
 mkdir -p "$STORAGE/content" "$STORAGE/cache"
 cd "$HOME_DIR"

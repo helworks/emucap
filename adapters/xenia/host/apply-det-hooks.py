@@ -1,8 +1,8 @@
 """Apply the emucap deterministic-mode edits to a Xenia Canary checkout (run from its root).
 
 Deterministic mode is on when EMUCAP_XENIA_DETERMINISTIC is set to a non-zero value (the
-emucap-xenia-host wrapper sets it). Everything a guest can observe then follows guest progress
-instead of host time:
+emucap-xenia-host wrapper sets it). These hooks provide emulated guest time and synchronized
+ring submissions. General scheduling of guest threads and asynchronous devices remains open:
 
 - Guest time (mftb, KeQuery*, the KeTimeStampBundle, Sleep) is an emulated tick counter. A
   timebase read advances it by one microsecond, KeDelayExecutionThread advances it by the
