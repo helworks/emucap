@@ -19,6 +19,8 @@
 #include "emucap_producer.h"
 #include "emucap_xenia_replay.h"
 #include "emucap_xenia_digest.h"
+#include "emucap_xenia_scheduler.h"
+#include "xenia/gpu/command_processor.h"
 
 #include "xenia/apu/audio_system.h"
 #include "xenia/base/clock.h"
@@ -55,6 +57,8 @@
 #ifndef EMUCAP_BUILD_ID
 #define EMUCAP_BUILD_ID "unknown"
 #endif
+
+namespace xe::kernel::xam { const int32_t* EmucapRtlRandomState(); }
 
 namespace xe {
 namespace gpu {
@@ -208,6 +212,21 @@ bool guest_digest(uint64_t& digest, std::string& error, const std::string& phase
 	word(xe::Clock::guest_tick_frequency());
 	word(xe::Clock::guest_system_time_base());
 	word(g_pad_buttons.load());
+	// Continuation checks include hidden logical dispatch/RNG/GPU state too.
+	try {
+		for(uint64_t value:emucap_xenia::Scheduler::Global().SemanticWords())word(value);
+	} catch(const std::logic_error& unavailable) {
+		error=std::string("scheduler witness unavailable: ")+unavailable.what();
+		return false;
+	}
+	auto* gpu=emu->graphics_system();
+	if(!gpu || !gpu->command_processor()){error="guest GPU state is unavailable";return false;}
+	word(0x58454e4750550001ull);
+	word(xe::gpu::RegisterFile::kRegisterCount);
+	for(uint32_t i=0;i<xe::gpu::RegisterFile::kRegisterCount;++i)word(gpu->register_file()->values[i]);
+	for(uint64_t value:gpu->command_processor()->EmucapSemanticWords())word(value);
+	for(size_t i=0;i<128;++i)word(uint32_t(xe::kernel::xam::EmucapRtlRandomState()[i]));
+
 	digest = hash.value;
 	return true;
 }

@@ -30,15 +30,38 @@ None for an unencrypted homebrew `.xex`. Retail discs and packages are the opera
 - Needs an X display (Xvfb works) and a Vulkan device (Mesa lavapipe works). The wrapper selects
   `--gpu=vulkan --apu=nop --hid=nop --discord=false --mute=true`.
 - Deterministic mode (`host/apply-det-hooks.py`, on by default; `EMUCAP_XENIA_DETERMINISTIC=0`
-  turns it off): guest time is an emulated tick counter (a timebase read advances it 1 us, a
-  `KeDelayExecutionThread` advances it by its interval without sleeping, each guest swap moves it
-  to the next 1/60 s frame time; the guest system time starts at 2024-01-01). The 1 ms
-  KeTimeStampBundle host timer and the host-paced vblank thread are off; the vblank is raised at
-  each swap. A guest write of `CP_RB_WPTR` waits until the command processor has executed the ring
-  (or stalls in `WAIT_REG_MEM`). The main thread parks before DLL thread-attach callbacks,
-  queued APCs and its entry-point instruction for
-  `start_frozen` (`pre_first_instruction`). General scheduling of guest threads and asynchronous
-  device events remains open work; replay validation rejects divergent state.
+  turns it off): `host/apply-scheduler-hooks.py` adds a central execution token while
+  retaining native guest stacks, a side-effecting HIR poll before every PPC instruction,
+  logical event/semaphore/mutant waits, virtual timers/APC alerts, and CP active/idle/memory-wait
+  handoff. Guest time observes instruction progress; delays block only the caller. The epoch
+  starts at 2024-01-01. I/O publication reservations specify a virtual due boundary and park
+  dispatch there until native completion, so host arrival cannot move that boundary or let a
+  timeout overtake it. A guest write of `CP_RB_WPTR` waits until the command processor drains
+  the ring or parks in `WAIT_REG_MEM`. The main thread parks before DLL callbacks, queued APCs
+  and its entry-point instruction for `start_frozen` (`pre_first_instruction`). The host
+  KeTimeStampBundle timer and host-paced vblank are off; vblank currently remains tied to swap.
+  These scheduler changes are under runtime validation. Complete asynchronous device admission,
+  independent periodic vblank and general title-wide scheduling remain open; strict replay
+  rejects divergent state.
+- Under the deterministic guest token, unregistered or unsupported wait targets and
+  completion-port waits return `X_STATUS_NOT_SUPPORTED` (`0xC00000BB`). Invalid wait arrays,
+  counts and types return `X_STATUS_INVALID_PARAMETER` before lookup or consumption.
+  Signal-and-wait validates both operands before signaling and propagates a failed mutant
+  release. These paths never fall back to a native wait or host deadline. Native host-control
+  waits without the guest token and behavior outside deterministic mode retain the native path.
+- Each reached PPC poll emits a five-byte call to a shared native helper and charges one
+  instruction immediately, including branches, calls, exits and time observations. The helper
+  preserves the allocated vector registers, flags and MXCSR. Cache placement checks code,
+  unwind and data capacity and native commit success before copying or publishing addresses.
+  An unhandled native POSIX fault restores the default signal action and terminates.
+- Deterministic guest entropy exports `XeCryptRandom` and `NetDll_XNetRandom` use a logical
+  byte stream. Its buffered state joins the strict replay digest alongside scheduler actor
+  IDs, queues, priorities, budgets, waits, virtual deadlines/events and CPU cursor, GPU
+  registers, CP ring state and the `RtlRandom` table. Native pointers and completion arrival
+  readiness are excluded. Legacy behavior outside deterministic mode is retained.
+  The bounded entropy audit found no implemented XAM GUID export in this pin. Optional
+  user-created profile IDs still use host entropy; that creation workflow is outside the
+  current fresh-default-profile proof.
 - `step` counts guest swaps on the command processor thread. In deterministic mode a frozen stop
   parks that thread at the swap while the kicking guest thread waits for it. Otherwise it parks
   the command processor and suspends every guest thread (Xenia's debugger pause, without pausing
@@ -64,3 +87,8 @@ Protected memory reads and fresh restart profiles are covered by
 `sh adapters/xenia/tests/test-digest.sh` (Linux).
 The controlled-start ordering test exercises the patched `XThread::Execute` prefix:
 `sh adapters/xenia/tests/test-entry.sh [patched-xenia-checkout]`.
+
+Dispatcher semantics and native completion ordering are covered by
+`sh adapters/xenia/tests/test-scheduler.sh`. Reproducible application to the pinned
+source and incremental hook reapplication are checked by
+`python3 adapters/xenia/tests/test-scheduler-hooks.py`.

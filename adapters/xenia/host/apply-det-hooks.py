@@ -1,24 +1,17 @@
-"""Apply the emucap deterministic-mode edits to a Xenia Canary checkout (run from its root).
+"""Apply deterministic clock and dispatcher hooks to the pinned Xenia checkout.
 
-Deterministic mode is on when EMUCAP_XENIA_DETERMINISTIC is set to a non-zero value (the
-emucap-xenia-host wrapper sets it). These hooks provide emulated guest time and synchronized
-ring submissions. General scheduling of guest threads and asynchronous devices remains open:
+Run from the upstream root. EMUCAP_XENIA_DETERMINISTIC enables the hooks. The
+final apply-scheduler-hooks.py stage adds exclusive, stack-preserving guest
+execution, a VOLATILE HIR budget poll, virtual waits/timers and CP handoff. Native
+I/O publication reservations carry logical due times and block admission at those
+boundaries until completion, independent of native worker arrival.
 
-- Guest time (mftb, KeQuery*, the KeTimeStampBundle, Sleep) is an emulated tick counter. A
-  timebase read advances it by one microsecond, KeDelayExecutionThread advances it by the
-  requested interval without sleeping, and every guest swap moves it to the next 1/60 s frame
-  time. The guest system time starts at a fixed date.
-- The 1 ms host timer that rewrote the KeTimeStampBundle and the host-paced vblank thread are
-  off; the bundle is refreshed when guest time advances, and a vblank (counter and interrupt
-  callback) is raised on the command processor thread at each swap.
-- Writing the ring buffer write pointer (CP_RB_WPTR) blocks the writing guest thread until the
-  command processor has executed everything up to it (or stalls in WAIT_REG_MEM), so GPU-written
-  memory (fences, read pointer write-back, resolves) is complete before the guest continues.
-- The title's main thread calls g_emucap_thread_entry_hook before DLL thread-attach callbacks,
-  queued APCs or its entry-point instruction (the controlled start).
-
-Guest threads still run on host threads; a title with several concurrently runnable guest
-threads is not made deterministic by these edits.
+Guest clocks observe instruction progress. Delays block only the caller, timers
+use virtual deadlines, and the canonical epoch remains 2024-01-01. The main entry
+gate precedes DLL/APC execution. Vblank is currently still raised at swaps; periodic
+vblank independent of swaps and complete asynchronous device admission remain
+open. Full guest scheduling/repeatability is not claimed by these hooks alone;
+strict replay and physical/VM/heap/PPC/clock digest validation remain required.
 """
 from pathlib import Path
 
@@ -285,4 +278,7 @@ edit("src/xenia/gpu/pm4_command_processor_implement.h",
      "    graphics_system_->EmucapMarkVblank();\n"
      "  }\n"
      "  if (g_emucap_swap_hook) {\n")
+# Keep scheduler edits separately re-applicable to an existing build cache.
+import runpy
+runpy.run_path(str(Path(__file__).with_name("apply-scheduler-hooks.py")))
 print("ok")

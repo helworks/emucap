@@ -16,6 +16,7 @@ prefix = source[begin:end] + '}\n'
 assert prefix.count('g_emucap_thread_entry_hook();') == 1, 'controlled-start hook is missing'
 
 before = r'''
+#include "emucap_xenia_scheduler.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -33,6 +34,7 @@ void (*g_emucap_thread_entry_hook)() = nullptr;
 class XThread {
  public:
   bool main_thread_ = true;
+  uint32_t thread_id_ = 1;
   Kernel* kernel_state() { return &kernel; }
   void DeliverAPCs() { guest_memory = 2; callbacks.push_back(2); }
   void Execute();
@@ -89,5 +91,5 @@ with tempfile.TemporaryDirectory(prefix='emucap-xenia-entry-') as tmp:
     exe = Path(tmp) / 'entry'
     cpp.write_text(before + prefix + after)
     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
-                    '-pthread', str(cpp), '-o', str(exe)], check=True)
+                    '-pthread', '-I'+str(Path(__file__).resolve().parent.parent/'host'), str(cpp), '-o', str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
