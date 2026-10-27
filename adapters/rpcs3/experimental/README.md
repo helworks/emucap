@@ -122,6 +122,23 @@ explains the address shift, without proving bytewise equivalence of all RAM or
 general functional equivalence. Canonical Root admission, complete writer
 coverage, kernel/device witnesses and public state support remain unavailable.
 
+The private input sources are a separate, unwired experiment. Their owned Pad
+projection preserves metadata, seven actual pad backings, data/history, controls,
+Move/gyro fields and configuration-related state without normalization. It
+passes 210 portable projection checks; its capture entry still rejects because
+the sys_io continuation and retained MCP transaction are unresolved.
+
+The private factory connects port 0, leaves six ports disconnected and establishes
+analog neutral values and offsets before publication. The regression executes
+real Native Pad/Move constructors, the actual factory and the byte-exact Native
+get-data body: the earlier source returns zero axes; the corrected source passes
+106 checks with neutral axes of 128. Birth/writer checks pass 39 cases. The worker
+returns through the real named-thread entry rather than draining opaque tasks.
+These tests do not execute emulator bootstrap, the real pad-thread creation or
+sys_io services. No active builder selects this profile yet; input admission and
+complete writer coverage remain unavailable. The frozen source/evidence hashes
+are in `rpcs3-private-input-frozen.json` in the workspace evidence directory.
+
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
 actual delegated lease. VBlank preflight retains context, IDM and queue locks
