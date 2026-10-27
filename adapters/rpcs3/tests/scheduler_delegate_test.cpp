@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "scheduler.h"
+#include <future>
+#include <iostream>
+#include <stdexcept>
+using emucap_rpcs3::DeterministicScheduler;
+int main() {
+  unsigned checks=0;
+  auto check=[&](bool ok){if(!ok)throw std::runtime_error("delegate check "+std::to_string(checks));++checks;};
+  DeterministicScheduler core;
+  check(core.reserve(1)&&core.start()&&core.enter(1));
+  check(core.set_device_event(1,{2,1,1}));
+  check(core.charge(1)==DeterministicScheduler::Tick::running);
+  std::vector<DeterministicScheduler::DeviceEvent> events;
+  check(core.drain_device_events(1,events)&&events.size()==1);
+  const auto event=events.front();
+  check(core.delegate_device_event(1,event));
+  std::promise<void> entered,release;
+  auto released=release.get_future();
+  auto worker=std::async(std::launch::async,[&]{
+    bool ok=core.enter_device_delegate(1,event)&&core.is_owner(1);
+    entered.set_value();released.get();
+    return ok&&core.leave_device_delegate(1,event);
+  });
+  entered.get_future().get();
+  check(!core.is_owner(1));
+  const auto words=core.semantic_words();
+  auto field=[&](const char* key){for(const auto& word:words)if(word.first==key)return word.second;throw std::runtime_error(key);};
+  check(field("scheduler.device_delegate.source")==1 && field("scheduler.device_delegate.domain")==2);
+  check(field("scheduler.device_delegate.phase")==2 && field("scheduler.delivering_device_events.count")==1);
+  release.set_value();
+  check(worker.get()&&core.is_owner(1));
+  check(core.complete_device_event(1,event));
+  check(core.charge(1)==DeterministicScheduler::Tick::running);
+  std::cout<<"native auxiliary delegation "<<checks<<" checks PASS\n";
+}
