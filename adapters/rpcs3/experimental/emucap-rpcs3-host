@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Private development entry point for full-process replay restarts.
+set -euo pipefail
+export EMUCAP_RPCS3_WRAPPER="${EMUCAP_RPCS3_WRAPPER:-$(realpath "$0")}"
+export EMUCAP_RPCS3_BASE_HOME="${EMUCAP_RPCS3_BASE_HOME:-${EMUCAP_GENERATION_HOME:?}}"
+exec "${EMUCAP_REPO_ROOT:?}/adapters/rpcs3/host/emucap-rpcs3-host" "$@"

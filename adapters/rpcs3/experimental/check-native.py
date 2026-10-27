@@ -1,0 +1,278 @@
+"""Compile the isolated native scheduler with cached RPCS3 flags; never invoke Ninja."""
+from pathlib import Path
+import json
+import shlex
+import subprocess
+import tempfile
+import importlib.util
+import shutil
+import ast
+import sys
+import hashlib
+
+root = Path('/home/helena/dev/helworks-emu')
+adapter = root / 'emucap/adapters/rpcs3'
+build = adapter / 'work/rpcs3/build-emucap'
+commands = json.loads((build / 'compile_commands.json').read_text())
+subprocess.run(['bash', str(adapter / 'tests/test-scheduler.sh')], check=True)
+subprocess.run(['bash', str(adapter / 'tests/test-boundary.sh')], check=True)
+subprocess.run(['bash', str(adapter / 'tests/test-dispatch.sh')], check=True)
+subprocess.run(['bash', str(adapter / 'tests/test-scheduler-device.sh')], check=True)
+subprocess.run(['bash', str(adapter / 'tests/test-scheduler-delegate.sh')], check=True)
+cache = adapter / 'work/scheduler/objects'
+cache.mkdir(parents=True, exist_ok=True)
+header_hashes = {}
+def digest(path):
+    key = str(path)
+    if key not in header_hashes:
+        header_hashes[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return header_hashes[key]
+with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
+    overlay = Path(tmp)
+    spec = importlib.util.spec_from_file_location('native_hooks', adapter / 'experimental/apply-native-hooks.py')
+    hooks = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hooks)
+    inputs = sorted({edit[0] for edit in hooks.edits})
+    baseline = adapter / 'host/apply-hooks.py'
+    pinned = set(inputs)
+    for node in ast.walk(ast.parse(baseline.read_text())):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith('rpcs3/') and '\n' not in node.value:
+            pinned.add(node.value)
+    for rel in sorted(pinned):
+        dst = overlay / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if rel.startswith('rpcs3/Emu/emucap/'):
+            dst.write_bytes((adapter / 'host' / Path(rel).name).read_bytes())
+        else:
+            dst.write_bytes(subprocess.check_output(['git', '-C', str(adapter / 'work/rpcs3'),
+                                                   'show', '2d103407f8715a4feff64012bd2d195878965822:' + rel]))
+    # Layer the independently reviewed baseline (including Galileo's zombie
+    # wait) in temporary files; the active cached native inputs are never reset.
+    subprocess.run(['python3', str(baseline)], cwd=overlay, check=True)
+    # Patched baseline headers are already present in the active immutable
+    # include tree. Keep the baseline renderer extension for the pure device
+    # overlay, with native relative-include fallback directories below.
+    for header in overlay.rglob('*.h'):
+        if header.name != 'RSXThread.h': header.unlink()
+    subprocess.run(['python3', str(adapter / 'experimental/apply-device-hooks.py'),
+                    str(adapter / 'work/rpcs3'), str(overlay / 'rpcs3')], check=True)
+    subprocess.run(['python3', str(adapter / 'experimental/apply-ppu-state-hooks.py'),
+                    str(adapter / 'work/rpcs3'), str(overlay)], check=True)
+    # Foreign typed readers are emitted in their original defining TUs; do not
+    # change native typeinfo layout or reinterpret unrelated map containers.
+    subprocess.run(['python3', str(adapter / 'experimental/apply-foreign-idm-hooks.py'),
+                    str(adapter / 'work/rpcs3'), str(overlay / 'rpcs3')], check=True)
+    foreign = json.loads((overlay / 'rpcs3/foreign-idm-manifest.json').read_text())
+    for helper in ('vm-globals', 'sysutil', 'bgm-state', 'spu-group-state'):
+        subprocess.run(['python3', str(adapter / ('experimental/apply-' + helper + '-hooks.py')),
+                        str(adapter / 'work/rpcs3'), str(overlay / 'rpcs3')], check=True)
+    subprocess.run(['python3', str(adapter / 'experimental/apply-audio-device-hooks.py'),
+                    str(adapter / 'work/rpcs3'), str(overlay / 'rpcs3')], check=True)
+    subprocess.run(['python3', str(adapter / 'experimental/apply-rsxaudio-hooks.py'),
+                    str(adapter / 'work/rpcs3'), str(overlay)], check=True)
+    for original in (adapter / 'work/rpcs3/Utilities').rglob('*'):
+        if original.suffix not in ('.h', '.hpp', '.inl'): continue
+        destination = overlay / original.relative_to(adapter / 'work/rpcs3')
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, destination)
+    # Native Loader/../../Utilities and CPU/../Cell relative paths cross these
+    # subtrees. Keep one physical header identity for the complete native header
+    # closure; libraries/build inputs remain read-only and are never rebuilt.
+    for original in (adapter / 'work/rpcs3/rpcs3').rglob('*'):
+        if original.suffix not in ('.h', '.hpp', '.inl'): continue
+        destination = overlay / original.relative_to(adapter / 'work/rpcs3')
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, destination)
+    # RSX source TUs also include Core/../RSXThread.h and similar relative
+    # parents. Complete this header subtree so those routes cannot re-enter the
+    # original physical headers beside our patched pragma-once definitions.
+    for original in (adapter / 'work/rpcs3/rpcs3/Emu/RSX').rglob('*'):
+        if original.suffix not in ('.h', '.hpp', '.inl'): continue
+        destination = overlay / 'rpcs3' / original.relative_to(adapter / 'work/rpcs3/rpcs3')
+        if not destination.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, destination)
+    headers = overlay / 'rpcs3/Emu/emucap'
+    headers.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(adapter / 'experimental/native_scheduler.h', headers / 'native_scheduler.h')
+    shutil.copy2(adapter / 'experimental/native_observe.h', headers / 'native_observe.h')
+    shutil.copy2(adapter / 'experimental/native_boundary.h', headers / 'native_boundary.h')
+    shutil.copy2(adapter / 'experimental/native_replay.h', headers / 'native_replay.h')
+    for original in (adapter / 'experimental').glob('native_*.h'):
+        shutil.copy2(original, headers / original.name)
+    shutil.copy2(root / 'emucap/adapters/_common/emucap_producer.h', headers / 'emucap_producer.h')
+    for name in ('emucap_rpcs3_cpu.h', 'emucap_rpcs3_memory.h', 'emucap_rpcs3_kernel.h', 'emucap_rpcs3_rsx.h'):
+        shutil.copy2(adapter / 'host' / name, headers / name)
+    if '--trace-scheduler' in sys.argv:
+        subprocess.run(['python3', str(adapter / 'experimental/apply-scheduler-trace-hooks.py'), str(overlay)], check=True)
+    hooks.apply(overlay)
+    subprocess.run(['python3', str(adapter / 'experimental/apply-dispatch-hooks.py'), str(overlay)], check=True)
+    pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
+    pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_boundary.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_replay.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_resources.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_lv2.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_vm.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_ppu.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_prx.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_ipc.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_audio.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_timers.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter / 'experimental/native_vblank.cpp', '/emucap/emucap_rpcs3.cpp')]
+    for name in ('cellAudio.cpp', 'sys_rsxaudio.cpp'):
+        pairs.append((next(overlay.rglob(name)), '/' + ('Cell/Modules/' if name == 'cellAudio.cpp' else 'Cell/lv2/') + name))
+    for name in ('sys_memory.cpp', 'cellSysutil.cpp'):
+        pairs.append((next(overlay.rglob(name)), '/' + ('Cell/Modules/' if name == 'cellSysutil.cpp' else 'Cell/lv2/') + name))
+    for name in ('emucap_rpcs3_audio.cpp', 'emucap_rpcs3_rsxaudio.cpp', 'emucap_rpcs3_vm_globals.cpp', 'emucap_rpcs3_sysutil.cpp', 'emucap_rpcs3_npdrm_keys.cpp', 'emucap_rpcs3_pagefault.cpp', 'emucap_rpcs3_bgm_state.cpp', 'emucap_rpcs3_spu_group_state.cpp'):
+        pairs.append((adapter / 'host' / name, '/emucap/emucap_rpcs3.cpp'))
+    pairs += [(adapter / 'host/emucap_rpcs3_foreign_idm.cpp', '/emucap/emucap_rpcs3.cpp')]
+    for unit in foreign['units']:
+        original = Path(unit['original'])
+        pairs.append((Path(unit['overlay']), '/' + str(original.relative_to(adapter / 'work/rpcs3/rpcs3'))))
+    pairs += [(adapter / 'host/emucap_rpcs3_device.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(root / 'emucap/adapters/_common/emucap_producer.cpp', '/emucap/emucap_producer.cpp')]
+    # Fingerprint every generated header and its overlay generator. No runtime
+    # path enters the signature, so temporary directory names do not force rebuild.
+    generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp')}
+    overlay_signature = b'native-overlay-v3' + json.dumps(sorted(generated)).encode()
+    objects = []
+    for index, (source, suffix) in enumerate(pairs):
+        entry = next(row for row in commands if row['file'].endswith(suffix))
+        args = shlex.split(entry['command'])
+        output = cache / (source.name + '.o')
+        metadata = output.with_suffix('.json')
+        diagnostic_flag = '--trace-scheduler' in sys.argv and source.name == 'native_scheduler.cpp'
+        signature = hashlib.sha256(entry['command'].encode() + source.read_bytes() +
+                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'')).hexdigest()
+        reuse = False
+        if output.exists() and metadata.exists():
+            old = json.loads(metadata.read_text())
+            reuse = old['signature'] == signature and all(Path(p).exists() and digest(Path(p)) == h for p, h in old['headers'].items())
+            reuse = reuse and all(generated.get(p) == h for p, h in old.get('overlay_headers', {}).items())
+        if reuse:
+            print('reuse isolated', source.name, flush=True)
+            objects.append(str(output))
+            continue
+        for i, arg in enumerate(args):
+            if arg == '-o': args[i + 1] = str(output)
+            elif arg == '-c': args[i + 1] = str(source)
+        args[1:1] = ['-I' + str(overlay), '-I' + str(overlay / 'rpcs3'), '-I' + str(adapter / 'experimental'),
+                     '-I' + str(adapter / 'host'),
+                     '-I' + str(adapter / 'work/rpcs3/rpcs3/Emu/RSX'),
+                     '-I' + str(adapter / 'work/rpcs3/rpcs3/Emu/RSX/NV47/FW'),
+                     '-iquote', str(headers),
+                     '-iquote', str(Path(entry['file']).parent)]
+        dependencies = output.with_suffix('.d')
+        args[1:1] = ['-MD', '-MF', str(dependencies)]
+        if diagnostic_flag: args.insert(1, '-DEMUCAP_RPCS3_DIAGNOSTIC_TRACE=1')
+        print('compile isolated', source.name, flush=True)
+        subprocess.run(args, cwd=entry['directory'], check=True)
+        assert output.stat().st_size > 0
+        headers_used = {}
+        overlays_used = {}
+        for name in shlex.split(dependencies.read_text().split(':', 1)[1].replace('\\\n', ' ')):
+            path = Path(name)
+            if not path.is_absolute(): path = Path(entry['directory']) / path
+            if path.is_relative_to(overlay):
+                relative = str(path.relative_to(overlay))
+                if relative in generated: overlays_used[relative] = generated[relative]
+                if path.suffix == '.h' and path.parent == headers:
+                    actual = (root / 'emucap/adapters/_common' / path.name if path.name == 'emucap_producer.h'
+                              else adapter / ('experimental' if path.name.startswith('native_') else 'host') / path.name)
+                    headers_used[str(actual)] = digest(path)
+                continue
+            headers_used[str(path)] = digest(path)
+        metadata.write_text(json.dumps({'signature': signature, 'headers': headers_used, 'overlay_headers': overlays_used}))
+        objects.append(str(output))
+    if '--link' in sys.argv:
+        text = (build / 'build.ninja').read_text()
+        start = text.index('build bin/rpcs3:')
+        block = text[start:text.index('\n\n', start)]
+        line = block.splitlines()[0].split(':', 1)[1].split()[1:]
+        main_objects = []
+        for word in line:
+            if word in ('|', '||'): break
+            main_objects.append(word)
+        variables = {}
+        for row in block.splitlines()[1:]:
+            if ' = ' in row:
+                key, value = row.strip().split(' = ', 1)
+                variables[key] = value.replace('$:', ':').replace('$$', '$')
+        # Redirect the native dependency output too; never overwrite link.d.
+        flags = shlex.split(variables.get('LINK_FLAGS', ''))
+        flags = [word.replace('--dependency-file=rpcs3/CMakeFiles/rpcs3.dir/link.d',
+                              '--dependency-file=' + str(overlay / 'experimental-link.d')) for word in flags]
+        out = adapter / 'work/scheduler'
+        out.mkdir(parents=True, exist_ok=True)
+        binary = out / 'rpcs3'
+        link = ['/usr/bin/clang++'] + shlex.split(variables.get('FLAGS', '')) + flags
+        # Cache only this isolated Docker link's ThinLTO products. Original
+        # archives/build cache stay read-only; backend parallelism remains two.
+        lto_cache = out / 'thinlto-cache'
+        lto_cache.mkdir(exist_ok=True)
+        link += ['-Wl,--thinlto-jobs=2', '-Wl,--thinlto-cache-dir=' + str(lto_cache),
+                 '-Wl,--thinlto-cache-policy=cache_size_bytes=1073741824:prune_interval=1200s']
+        link += objects + main_objects + ['-o', str(binary)]
+        link += shlex.split(variables.get('LINK_PATH', '')) + shlex.split(variables['LINK_LIBRARIES'])
+        assert not any('--whole-archive' in arg for arg in link), 'override objects require ordinary archive extraction'
+        print('link isolated scheduler executable', binary, flush=True)
+        subprocess.run(link, cwd=build, check=True)
+        print('linked', binary, flush=True)
+        if '--timer-fixture' in sys.argv:
+            import os
+            subprocess.run(['bash', str(root / 'harness/continuation/rpcs3-timer-build.sh')], check=True)
+            os.environ['EMUCAP_RPCS3_FIXTURE_DRIVER'] = 'timer_fixture.py'
+        tags = [sys.argv[i + 1] for i, arg in enumerate(sys.argv[:-1]) if arg == '--fixture']
+        for tag in tags:
+            subprocess.run(['bash', str(adapter / 'experimental/run-native-fixture.sh'), tag], check=True)
+        if len(tags) > 1:
+            results = [json.loads((root / 'evidence/continuation-linux' / tag / 'result.json').read_text()) for tag in tags]
+            first = results[0]
+            for result in results[1:]:
+                for phase in ('initial', 'workers_started', 'control_written_frozen', 'joined'):
+                    assert result[phase] == first[phase], ('fresh-process scheduler divergence', phase)
+            comparison = {'passed': True, 'tags': tags, 'positions_and_registers_and_memory_equal': True,
+                          'executable_sha256': first['executable_sha256']}
+            (root / 'evidence/continuation-linux/rpcs3-native-fixed-comparison.json').write_text(json.dumps(comparison, indent=2))
+            print('fresh-process fixture clocks/order/hashes/registers/checkpoints identical', flush=True)
+        timer_tags = [sys.argv[i + 1] for i, arg in enumerate(sys.argv[:-1]) if arg == '--timer-proof']
+        if timer_tags:
+            import os
+            subprocess.run(['bash', str(root / 'harness/continuation/rpcs3-timer-build.sh')], check=True)
+            timer_environment = dict(os.environ, EMUCAP_RPCS3_FIXTURE_DRIVER='timer_fixture.py')
+            for tag in timer_tags:
+                subprocess.run(['bash', str(adapter / 'experimental/run-native-fixture.sh'), tag], env=timer_environment, check=True)
+            results = [json.loads((root / 'evidence/continuation-linux' / tag / 'result.json').read_text()) for tag in timer_tags]
+            first = results[0]
+            for result in results[1:]:
+                for phase in ('initial', 'workers_started', 'control_written_frozen', 'joined'):
+                    assert result[phase] == first[phase], ('fresh-process native timer divergence', phase)
+                assert result['timer_events'] == first['timer_events']
+                assert result['oneshot_logical_ticks'] == first['oneshot_logical_ticks']
+            (root / 'evidence/continuation-linux/rpcs3-native-timer-comparison.json').write_text(json.dumps(
+                {'passed': True, 'tags': timer_tags, 'executable_sha256': first['executable_sha256'],
+                 'events': first['timer_events'], 'logical_ticks': first['oneshot_logical_ticks']}, indent=2))
+            print('actual native oneshot/periodic timer events and clock identical across fresh processes', flush=True)
+        vblank_tags = [sys.argv[i + 1] for i, arg in enumerate(sys.argv[:-1]) if arg == '--vblank-proof']
+        if vblank_tags:
+            import os
+            subprocess.run(['bash', str(root / 'harness/continuation/rpcs3-vblank-build.sh')], check=True)
+            vblank_environment = dict(os.environ, EMUCAP_RPCS3_FIXTURE_DRIVER='vblank_fixture.py')
+            for tag in vblank_tags:
+                subprocess.run(['bash', str(adapter / 'experimental/run-native-fixture.sh'), tag], env=vblank_environment, check=True)
+            results = [json.loads((root / 'evidence/continuation-linux' / tag / 'result.json').read_text()) for tag in vblank_tags]
+            first = results[0]
+            for result in results[1:]:
+                for phase in ('initial', 'workers_started', 'control_written_frozen', 'joined'):
+                    assert result[phase] == first[phase], ('fresh-process native VBlank divergence', phase)
+                assert result['vblank_events'] == first['vblank_events']
+                assert result['vblank_logical_rate'] == first['vblank_logical_rate']
+            (root / 'evidence/continuation-linux/rpcs3-native-vblank-comparison.json').write_text(json.dumps(
+                {'passed': True, 'tags': vblank_tags, 'executable_sha256': first['executable_sha256'],
+                 'events': first['vblank_events'], 'clock': first['vblank_logical_rate']}, indent=2))
+            print('actual native RSX VBlank 60Hz events/driver timestamps identical across fresh processes', flush=True)
+print('native scheduler and', len(inputs), 'patched inputs compiled; active inputs/objects untouched')
