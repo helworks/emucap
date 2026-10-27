@@ -2,6 +2,8 @@
 #include "stdafx.h"
 #include "native_runtime.h"
 #include "native_profile.h"
+#include "emucap_rpcs3_observation_guard.h"
+#include "Emu/RSX/RSXThread.h"
 #include "Emu/IdManager.h"
 #include "Emu/Cell/PPUInterpreter.h"
 #include "Emu/Cell/SPUInterpreter.h"
@@ -15,10 +17,14 @@ namespace emucap_rpcs3::native_runtime {
 bool capture(const std::function<bool()>& frozen,uint64_t generation,Words& output,std::string& error) {
   native_profile::Receipt birth;
   native_profile::Resolved selected;
-  if(!generation||!frozen||!frozen()||!native_profile::read_resolved(selected,birth,error))return false;
+  observation_guard::Guard<&::rsx::get_current_renderer> guard(generation,frozen);
+  if(!guard.check(error)||!native_profile::read_resolved(selected,birth,error)||!guard.actual(error))return false;
   const auto retained=[&](uint64_t requested){
     native_profile::Receipt current;
-    return requested==generation&&frozen()&&native_profile::read(current,error)&&current==birth;
+    if(requested!=generation){error="native runtime callback requested a different generation";return false;}
+    if(!guard.check(error)||!native_profile::read(current,error))return false;
+    if(current!=birth){error="native runtime birth receipt changed";return false;}
+    return guard.actual(error);
   };
   Words words;
   auto append=[&](const char* prefix,const auto& state){
@@ -56,6 +62,7 @@ bool capture(const std::function<bool()>& frozen,uint64_t generation,Words& outp
   words.emplace_back("profile.ppu_decoder",birth.ppu_decoder);words.emplace_back("profile.spu_decoder",birth.spu_decoder);
   words.emplace_back("profile.llvm_precompilation",birth.llvm_precompilation);
   words.emplace_back("profile.spu_cache",selected.spu_cache);
+  if(!guard.actual(error))return false;
   output=std::move(words);error.clear();return true;
 }
 }
