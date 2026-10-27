@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# New opt-in private profile. The proven raw-clock wrapper stays unchanged.
+set -euo pipefail
+HERE="${EMUCAP_REPO_ROOT:?}/adapters/rpcs3/experimental"
+export EMUCAP_RPCS3_NATIVE_PROFILE=static-ppu-spu-v2
+export EMUCAP_RPCS3_NATIVE_SCHEDULER=development-static-ppu
+export EMUCAP_RPCS3_DEBUG_WORKERS_IDLE=disabled-from-birth-v1
+export EMUCAP_RPCS3_PPU_DECODER='Interpreter (static)'
+export EMUCAP_RPCS3_SPU_DECODER='Interpreter (static)'
+# Native initialize still opens a temporary cache; keep it generation-owned.
+unset EMUCAP_RPCS3_CACHE
+export EMUCAP_RPCS3_PROFILE_NATIVE_EXE="${EMUCAP_RPCS3_PROFILE_NATIVE_EXE:-${EMUCAP_RPCS3_EXE:?}}"
+export EMUCAP_RPCS3_EXE="$HERE/static-profile-exec.py"
+export EMUCAP_RPCS3_WRAPPER="$(realpath "$0")"
+export EMUCAP_RPCS3_BASE_HOME="${EMUCAP_RPCS3_BASE_HOME:-${EMUCAP_GENERATION_HOME:?}}"
+exec "${EMUCAP_REPO_ROOT:?}/adapters/rpcs3/host/emucap-rpcs3-host" "$@"
