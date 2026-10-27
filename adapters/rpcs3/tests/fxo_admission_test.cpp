@@ -19,9 +19,14 @@ int main(int argc,char**) {
     const bool ok=a::admit(a::pin,census,proofs,7,error);
     check(ok==(rule.kind==a::Kind::projected||rule.kind==a::Kind::host_diagnostic||rule.kind==a::Kind::typed_diagnostic),"every exact catalog rule obeys closed policy");
   }
-  for(auto name:{"spu_group_log_state_t","sysutil_cb_manager","ppu_function_manager","ppu_far_jumps_t","page_fault_event_entries","loaded_npdrm_keys","main_ppu_module<lv2_obj>"}) {
+  for(auto name:{"spu_group_log_state_t","sysutil_cb_manager","ppu_function_manager","ppu_far_jumps_t","page_fault_event_entries","page_fault_notification_entries","loaded_npdrm_keys","main_ppu_module<lv2_obj>","sys_memory_address_table","sys_vm_global_t","ppu_toc_manager","ppu_patch_block_registry_t","prx_names_table","bgm_manager"}) {
     census={name};proofs={{name,7,22,true}};
-    check(a::classify(name).kind==a::Kind::guest_state&&!a::admit(a::pin,census,proofs,7,error),"guest gap cannot be blessed by generic receipt");
+    check(a::classify(name).kind==a::Kind::projected&&a::admit(a::pin,census,proofs,7,error),"reviewed live native family requires its typed frozen capture receipt");
+    check(!a::admit(a::pin,census,{},7,error),"known family alone cannot replace typed capture");
+  }
+  for(auto name:{"named_thread<watchdog_t>","vfs_manager","pad_info"}) {
+    census={name};proofs={{name,7,22,true}};
+    check(!a::admit(a::pin,census,proofs,7,error),"unreviewed native family cannot be blessed by a generic receipt");
   }
   for(auto name:{"socket_raw_logging<raw_bind>","socket_raw_logging<raw_select>","log_t","last_reported_memory_stats"}) {
     census={name};check(a::admit(a::pin,census,{},7,error),"source-proven diagnostic only");
