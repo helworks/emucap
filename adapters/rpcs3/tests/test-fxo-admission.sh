@@ -19,7 +19,10 @@ for n in (1,2,4):
  counts.append(len(d['fxo_types']))
  assert {k:v for k,v in collections.Counter(d['fxo_types']).items() if v>1}=={'logged_t':2}
 compiled=subprocess.check_output([sys.argv[2],'--catalog'],text=True).splitlines()
-assert set(compiled)==set.union(*sets) and len(compiled)==len(set(compiled))==196
+expected=set.union(*sets)
+expected.remove('logged_t')
+expected.update(['cellNetCtl.logged_t','nv4097.logged_t'])
+assert set(compiled)==expected and len(compiled)==len(set(compiled))==197
 assert counts==[196,197,197]
-print('actual native census equality PASS: objects',counts,'unique names',[len(s) for s in sets],'catalog union',len(compiled),'collision logged_t x2 (must reject without typed identity)')
+print('actual native census equality PASS: objects',counts,'raw unique names',[len(s) for s in sets],'canonical catalog',len(compiled),'raw logged_t rejected; distinct local types require typed receipts')
 PY

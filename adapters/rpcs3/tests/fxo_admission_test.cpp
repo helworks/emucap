@@ -17,13 +17,13 @@ int main(int argc,char**) {
   for(const auto& rule:a::catalog()) {
     census={rule.family};proofs={{rule.family,7,11,true}};
     const bool ok=a::admit(a::pin,census,proofs,7,error);
-    check(ok==(rule.kind==a::Kind::projected||rule.kind==a::Kind::host_diagnostic),"every exact catalog rule obeys closed policy");
+    check(ok==(rule.kind==a::Kind::projected||rule.kind==a::Kind::host_diagnostic||rule.kind==a::Kind::typed_diagnostic),"every exact catalog rule obeys closed policy");
   }
   for(auto name:{"spu_group_log_state_t","sysutil_cb_manager","ppu_function_manager","ppu_far_jumps_t","page_fault_event_entries","loaded_npdrm_keys","main_ppu_module<lv2_obj>"}) {
     census={name};proofs={{name,7,22,true}};
     check(a::classify(name).kind==a::Kind::guest_state&&!a::admit(a::pin,census,proofs,7,error),"guest gap cannot be blessed by generic receipt");
   }
-  for(auto name:{"socket_raw_logging<raw_bind>","socket_raw_logging<raw_select>","log_t","logged_t","last_reported_memory_stats"}) {
+  for(auto name:{"socket_raw_logging<raw_bind>","socket_raw_logging<raw_select>","log_t","last_reported_memory_stats"}) {
     census={name};check(a::admit(a::pin,census,{},7,error),"source-proven diagnostic only");
   }
   for(auto name:{"putllc16_statistics_t","rchcnt_statistics_t","reduced_statistics_t","named_thread<ppu_syscall_usage>","named_thread<perf_monitor>"}) {
@@ -31,7 +31,14 @@ int main(int argc,char**) {
   }
   census={"named_thread<cpu_prof>"};proofs={{census[0],7,22,true}};
   check(!a::admit(a::pin,census,proofs,7,error),"profiler with retained CPU references stays blocked without immutable-from-start disabled proof");
-  for(auto name:{"socket_raw_logging<newtype>","id_manager::id_map<newtype>","named_thread<newtype>","new_idle_cache","ppu_linkage_info ",""}) {
+  for(auto name:{"cellNetCtl.logged_t","nv4097.logged_t"}) {
+    census={name};proofs={{name,7,4,true}};
+    check(a::classify(name).kind==a::Kind::typed_diagnostic,"colliding local types require typed recognition");
+    check(!a::admit(a::pin,census,{},7,error),"canonical tag alone does not prove diagnostic identity");
+    check(a::admit(a::pin,census,proofs,7,error),"actual typed diagnostic receipt accepted");
+    proofs[0].generation=6;check(!a::admit(a::pin,census,proofs,7,error),"stale typed diagnostic receipt rejects");
+  }
+  for(auto name:{"logged_t","socket_raw_logging<newtype>","id_manager::id_map<newtype>","named_thread<newtype>","new_idle_cache","ppu_linkage_info ",""}) {
     census={name};proofs={{name,7,11,true}};
     check(a::classify(name).kind==a::Kind::unknown&&!a::admit(a::pin,census,proofs,7,error),"unknown/default rejects even with receipt");
   }

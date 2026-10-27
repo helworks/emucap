@@ -11,10 +11,12 @@
 
 namespace emucap_rpcs3::fxo_admission {
 inline constexpr std::string_view pin="2d103407f8715a4feff64012bd2d195878965822";
-enum class Kind {unknown,projected,host_diagnostic,guest_state,unreviewed};
+enum class Kind {unknown,projected,host_diagnostic,typed_diagnostic,guest_state,unreviewed};
 struct Rule {std::string_view family;Kind kind;std::string_view owner;std::string_view source;};
-// Exact names copied from the supplied native census union, not wildcard rules.
-inline constexpr std::array<Rule,196> rules={{
+// Exact canonical families from the pinned native census, no wildcard rules.
+// Two local types share raw "logged_t": the native owner must recognize their
+// actual descriptors before supplying these distinct fixed logical tags.
+inline constexpr std::array<Rule,197> rules={{
   {"(anonymous namespace)::jit_module_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"(anonymous namespace)::shared_memory_area_lock",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"(anonymous namespace)::storage_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
@@ -30,6 +32,7 @@ inline constexpr std::array<Rule,196> rules={{
   {"bgm_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"board_storage",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"browser_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"cellNetCtl.logged_t",Kind::typed_diagnostic,"diagnostic-identity","Emu/Cell/Modules/cellNetCtl.cpp:222-234; exact native descriptor receipt required"},
   {"cell_resc_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"content_id_map",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"content_permission",Kind::unreviewed,"unassigned","native census only; no admission proof"},
@@ -95,7 +98,6 @@ inline constexpr std::array<Rule,196> rules={{
   {"libio_sys_config",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"loaded_npdrm_keys",Kind::guest_state,"loader","Crypto/unedat.h:14-40; Emu/Cell/lv2/sys_fs.cpp:1147-1178"},
   {"log_t",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net.cpp:1454-1463"},
-  {"logged_t",Kind::host_diagnostic,"diagnostic","Emu/Cell/Modules/cellNetCtl.cpp:222-234; Emu/RSX/NV47/HW/nv4097.cpp:652-660"},
   {"lv2_config",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"lv2_fs_mount_info_map",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"lv2_memory_container",Kind::projected,"resources","experimental/native_resources.cpp"},
@@ -140,6 +142,7 @@ inline constexpr std::array<Rule,196> rules={{
   {"np::ip_address_translator",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"np::ipv6_support_state",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"np_state",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"nv4097.logged_t",Kind::typed_diagnostic,"diagnostic-identity","Emu/RSX/NV47/HW/nv4097.cpp:652-660; exact native descriptor receipt required"},
   {"osk_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"pad_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"page_fault_event_entries",Kind::guest_state,"page-fault","Emu/Cell/lv2/sys_mmapper.h:91-97"},
@@ -223,7 +226,9 @@ struct Receipt {std::string_view family;uint64_t generation;uint64_t words;bool 
 // must be supplied by the real typed backend AFTER successful complete logical
 // capture, with the same held frozen generation. It is not established by a
 // nonzero hash, this classifier, a diagnostic name, or an idle-thread count.
-// Only reviewed existing projection families accept receipts. Guest-state gaps,
+// Only reviewed projection/typed-diagnostic families accept receipts. The latter
+// require successful exact native descriptor recognition, never a raw name.
+// Guest-state gaps,
 // unreviewed families and unknown defaults always reject, even with a receipt.
 // Census must be the COMPLETE real initialized native iterator inventory held
 // for that generation; this API cannot prove completeness of a supplied subset.
@@ -243,7 +248,7 @@ inline bool admit(std::string_view source_pin,std::span<const std::string_view> 
     else if(rule.kind==Kind::unknown) reason="unknown initialized FXO";
     else if(rule.kind==Kind::unreviewed) reason="unreviewed initialized FXO";
     else if(rule.kind==Kind::guest_state) reason="guest state lacks reviewed projection";
-    else if(rule.kind==Kind::projected) {
+    else if(rule.kind==Kind::projected||rule.kind==Kind::typed_diagnostic) {
       const auto it=proofs.find(name);
       if(it==proofs.end()||!it->second->complete||it->second->generation!=generation||!it->second->words)
         reason="missing/incomplete/stale typed FXO projection";
