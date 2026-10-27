@@ -1,0 +1,43 @@
+#include "emucap_rpcs3_fxo_admission.h"
+#include <cstdlib>
+#include <iostream>
+namespace a=emucap_rpcs3::fxo_admission;
+namespace {unsigned checks=0;void check(bool ok,const char* what){++checks;if(!ok){std::cerr<<what<<'\n';std::exit(1);}}}
+int main(int argc,char**) {
+  if(argc>1){for(const auto& rule:a::catalog())std::cout<<rule.family<<'\n';return 0;}
+  std::string error;
+  std::vector<std::string_view> census={"ppu_linkage_info"};
+  std::vector<a::Receipt> proofs={{"ppu_linkage_info",7,10,true}};
+  check(a::admit(a::pin,census,proofs,7,error)&&error.empty(),"exact covered family with current proof");
+  check(!a::admit(a::pin,census,{},7,error)&&error.find("ppu_linkage_info")!=error.npos,"missing projection rejects");
+  proofs[0].generation=6;check(!a::admit(a::pin,census,proofs,7,error),"stale proof rejects");
+  proofs[0].generation=7;proofs[0].words=0;check(!a::admit(a::pin,census,proofs,7,error),"zero placeholder rejects");
+  proofs[0].words=10;proofs[0].complete=false;check(!a::admit(a::pin,census,proofs,7,error),"incomplete proof rejects");
+  proofs[0].complete=true;
+  for(const auto& rule:a::catalog()) {
+    census={rule.family};proofs={{rule.family,7,11,true}};
+    const bool ok=a::admit(a::pin,census,proofs,7,error);
+    check(ok==(rule.kind==a::Kind::projected||rule.kind==a::Kind::host_diagnostic),"every exact catalog rule obeys closed policy");
+  }
+  for(auto name:{"spu_group_log_state_t","sysutil_cb_manager","ppu_function_manager","ppu_far_jumps_t","page_fault_event_entries","loaded_npdrm_keys","main_ppu_module<lv2_obj>"}) {
+    census={name};proofs={{name,7,22,true}};
+    check(a::classify(name).kind==a::Kind::guest_state&&!a::admit(a::pin,census,proofs,7,error),"guest gap cannot be blessed by generic receipt");
+  }
+  for(auto name:{"socket_raw_logging<raw_bind>","socket_raw_logging<raw_select>","log_t","logged_t","last_reported_memory_stats"}) {
+    census={name};check(a::admit(a::pin,census,{},7,error),"source-proven diagnostic only");
+  }
+  for(auto name:{"socket_raw_logging<newtype>","id_manager::id_map<newtype>","named_thread<newtype>","new_idle_cache","ppu_linkage_info ",""}) {
+    census={name};proofs={{name,7,11,true}};
+    check(a::classify(name).kind==a::Kind::unknown&&!a::admit(a::pin,census,proofs,7,error),"unknown/default rejects even with receipt");
+  }
+  census={"log_t","log_t"};check(!a::admit(a::pin,census,{},7,error),"duplicate census rejects ambiguous identity");
+  census={"ppu_linkage_info"};proofs={{"ppu_linkage_info",7,11,true},{"ppu_linkage_info",7,12,true}};
+  check(!a::admit(a::pin,census,proofs,7,error),"duplicate receipt rejects");
+  check(!a::admit("wrong-pin",{}, {},7,error),"wrong source pin rejects");
+  check(!a::admit(a::pin,{}, {},0,error),"missing frozen generation rejects");
+  census={"sysutil_cb_manager","spu_group_log_state_t"};
+  check(!a::admit(a::pin,census,{},7,error)&&error.find(census[0])!=error.npos&&error.find(census[1])!=error.npos,"all missing coverage named explicitly");
+  auto first=error;std::reverse(census.begin(),census.end());
+  check(!a::admit(a::pin,census,{},7,error)&&error==first,"canonical missing coverage independent of enumeration order");
+  std::cout<<"rpcs3_fxo_admission: "<<checks<<" checks PASS; catalog="<<a::catalog().size()<<'\n';
+}

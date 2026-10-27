@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <map>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace emucap_rpcs3::fxo_admission {
+inline constexpr std::string_view pin="2d103407f8715a4feff64012bd2d195878965822";
+enum class Kind {unknown,projected,host_diagnostic,guest_state,unreviewed};
+struct Rule {std::string_view family;Kind kind;std::string_view owner;std::string_view source;};
+// Exact names copied from the supplied native census union, not wildcard rules.
+inline constexpr std::array<Rule,196> rules={{
+  {"(anonymous namespace)::jit_module_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"(anonymous namespace)::shared_memory_area_lock",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"(anonymous namespace)::storage_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"NullKeyboardHandler",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"SysutilEventStatus<305>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"audio::audio_fxo",Kind::projected,"NoAudio2","experimental/native_audio.cpp"},
+  {"audio_out_configuration",Kind::projected,"NoAudio2","experimental/native_audio.cpp"},
+  {"avc2_settings",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"avc_settings",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"avconf_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"awake_pushed",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"basic_mouse_handler",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"bgm_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"board_storage",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"browser_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"cell_resc_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"content_id_map",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"content_permission",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"cross_controller",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"current_trophy_name",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"default_sys_fs_container",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"disable_precomp_t",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"disc_change_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"fs_aio_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"game_exec_data",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"gcm_config",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"gem_camera_shared",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"hle_locks_t",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"hle_vars_save",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"http_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"id_manager::id_map<CellJpgDecSubHandle>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<HeapInfo>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<VpostInstance>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<clan::clan_request_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<commerce2_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lookup_title_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lookup_transaction_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_config_handle>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_config_service>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_config_service_listener>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_fs_object>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_io_buf>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_memory_container>",Kind::projected,"core-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_obj>",Kind::projected,"core-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_socket>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_spu_group>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<lv2_storage>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<match2_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<matching_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<memory_pool_t>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<memory_viewer_handle>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<named_thread<dmux_pamf_spu_context>>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<named_thread<ppu_thread>>",Kind::projected,"core-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<named_thread<spu_thread>>",Kind::projected,"core-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<ppu_thread>",Kind::projected,"core-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<score_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<score_transaction_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<search_object_t>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<signaling_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<sns_fb_handle_t>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<sys_vm_t>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<trophy_context_t>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<trophy_handle_t>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<tus_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<tus_transaction_ctx>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"id_manager::id_map<vdec_context>",Kind::projected,"foreign-idm","Emu/IdManager.h:281; experimental/native_lv2.cpp; host/emucap_rpcs3_foreign_idm.h"},
+  {"ime_jp_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"init_pushed",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"ipc_manager<lv2_cond, unsigned long>",Kind::projected,"ipc7","experimental/native_ipc.cpp"},
+  {"ipc_manager<lv2_event_flag, unsigned long>",Kind::projected,"ipc7","experimental/native_ipc.cpp"},
+  {"ipc_manager<lv2_event_queue, unsigned long>",Kind::projected,"ipc7","experimental/native_ipc.cpp"},
+  {"ipc_manager<lv2_memory, unsigned long>",Kind::projected,"ipc7","experimental/native_ipc.cpp"},
+  {"ipc_manager<lv2_mutex, unsigned long>",Kind::projected,"ipc7","experimental/native_ipc.cpp"},
+  {"ipc_manager<lv2_rwlock, unsigned long>",Kind::projected,"ipc7","experimental/native_ipc.cpp"},
+  {"ipc_manager<lv2_sema, unsigned long>",Kind::projected,"ipc7","experimental/native_ipc.cpp"},
+  {"jit_core_allocator",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"last_reported_memory_stats",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_memory.cpp:19-28,397-417"},
+  {"libio_sys_config",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"loaded_npdrm_keys",Kind::guest_state,"loader","Crypto/unedat.h:14-40; Emu/Cell/lv2/sys_fs.cpp:1147-1178"},
+  {"log_t",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net.cpp:1454-1463"},
+  {"logged_t",Kind::host_diagnostic,"diagnostic","Emu/Cell/Modules/cellNetCtl.cpp:222-234; Emu/RSX/NV47/HW/nv4097.cpp:652-660"},
+  {"lv2_config",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"lv2_fs_mount_info_map",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"lv2_memory_container",Kind::projected,"resources","experimental/native_resources.cpp"},
+  {"lv2_update_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"main_ppu_module<lv2_obj>",Kind::guest_state,"loader","Emu/Cell/PPUAnalyser.h:113-158,269-276"},
+  {"memory_viewer_fxo",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"msg_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"music_decode",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"music_decode2",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"music_export",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"music_state",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<NullGSRender>",Kind::projected,"NullRSX","host/emucap_rpcs3_device.cpp"},
+  {"named_thread<camera_context>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<cell_audio_thread>",Kind::projected,"NoAudio2","experimental/native_audio.cpp"},
+  {"named_thread<cpu_prof>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<gdb_thread>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<gem_config_data>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<gem_tracker>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<gun_handler>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<lv2_timer_thread>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<mic_context>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<msg_dlg_thread_info>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<netstart_hack>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<network_thread>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<np::np_handler>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<p2p_thread>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<pad_thread>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<perf_monitor>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<ppu_syscall_usage>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<progress_dialog_server>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<rsx::overlays::media_list_dialog_thread>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<rsxaudio_backend_thread>",Kind::projected,"NoAudio2","experimental/native_audio.cpp"},
+  {"named_thread<rsxaudio_data_thread>",Kind::projected,"NoAudio2","experimental/native_audio.cpp"},
+  {"named_thread<signaling_handler>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<spu_llvm>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<tcp_timeout_monitor>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<usb_handler_thread>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<vk::driver_manager_t>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<vuart_av_thread>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"named_thread<watchdog_t>",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"np::dnshook",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"np::ip_address_translator",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"np::ipv6_support_state",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"np_state",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"osk_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"pad_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"page_fault_event_entries",Kind::guest_state,"page-fault","Emu/Cell/lv2/sys_mmapper.h:91-97"},
+  {"page_fault_notification_entries",Kind::guest_state,"page-fault","Emu/Cell/lv2/sys_mmapper.h:79-89"},
+  {"patch_engine",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"photo_export",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"photo_import",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"png_encoder",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"ppu_far_jumps_t",Kind::guest_state,"Cicero-dispatch","Emu/Cell/PPUThread.cpp:880-1003"},
+  {"ppu_function_manager",Kind::guest_state,"Cicero-dispatch","Emu/Cell/PPUFunction.h:257-325"},
+  {"ppu_interpreter_rt",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"ppu_linkage_info",Kind::projected,"linkage","Emu/Cell/PPUModule.cpp:160; experimental/native_prx.cpp"},
+  {"ppu_patch_block_registry_t",Kind::unreviewed,"Cicero-dispatch","Utilities/ppu_patch.h:8; Utilities/bin_patch.cpp:1228; PPUTranslator.cpp:52 ARCH_ARM64 consumer"},
+  {"ppu_thread_cleaner",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"ppu_toc_manager",Kind::unreviewed,"Cicero-dispatch","Emu/Cell/PPUThread.cpp:730-765 diagnostic consumer; no complete exclusion proof"},
+  {"progress_dialog_workaround",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"prx_names_table",Kind::unreviewed,"Cicero-dispatch","Emu/Cell/PPUModule.cpp:1527; no complete exclusion proof"},
+  {"putllc16_statistics_t",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"raw_spu_cleanup",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"rchcnt_statistics_t",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"rec_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"reduced_statistics_t",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"rsx::avconf",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"rsx::dma_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"rsx::vblank_thread",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"rudp_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"save_lv2_tag",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"savedata_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sceNpBasicSendMessage_time_slots",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sceNpEulaCallbacksRegistered",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sce_np_clans_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sce_np_sns_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sce_np_trophy_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sce_np_util_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"screenshot_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"search_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"service_event_id",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"socket_raw_logging<raw_bind>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_close>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_getpeername>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_getsockname>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_getsockopt>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_listen>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_poll>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_recvfrom>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_select>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_sendmsg>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_sendto>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_setsockopt>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"socket_raw_logging<raw_shutdown>",Kind::host_diagnostic,"diagnostic","Emu/Cell/lv2/sys_net/lv2_socket_raw.cpp:7-23"},
+  {"spu_cache",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"spu_group_log_state_t",Kind::guest_state,"guest-scalar","Emu/Cell/lv2/sys_spu.cpp:2393-2423"},
+  {"spu_interpreter_rt",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"spu_limits_t",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"spu_runtime",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"ssl_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sub_display_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sys_memory_address_table",Kind::guest_state,"parent-VM","Emu/Cell/lv2/sys_memory.h"},
+  {"sys_vm_global_t",Kind::guest_state,"parent-VM","Emu/Cell/lv2/sys_vm.cpp"},
+  {"syscache_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"system_sw_version",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"sysutil_cb_manager",Kind::guest_state,"callbacks","Emu/Cell/Modules/cellSysutil.cpp:172-231,685-750"},
+  {"thread_index_allocator",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"thread_t",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"user_info_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"usio_memory",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"utils::video_provider",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"vfs_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"video_export",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"vk::descriptors::dispatch_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"voice_manager",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+}};
+inline std::span<const Rule> catalog(){return rules;}
+inline Rule classify(std::string_view family) {
+  const auto it=std::lower_bound(rules.begin(),rules.end(),family,[](const Rule& r,std::string_view n){return r.family<n;});
+  return it!=rules.end()&&it->family==family?*it:Rule{family,Kind::unknown,"unassigned","outside pinned census"};
+}
+struct Receipt {std::string_view family;uint64_t generation;uint64_t words;bool complete;};
+
+// Inventory policy ONLY: never reads/casts/constructs a native object. A receipt
+// must be supplied by the real typed backend AFTER successful complete logical
+// capture, with the same held frozen generation. It is not established by a
+// nonzero hash, this classifier, a diagnostic name, or an idle-thread count.
+// Only reviewed existing projection families accept receipts. Guest-state gaps,
+// unreviewed families and unknown defaults always reject, even with a receipt.
+// Census must be the COMPLETE real initialized native iterator inventory held
+// for that generation; this API cannot prove completeness of a supplied subset.
+inline bool admit(std::string_view source_pin,std::span<const std::string_view> census,
+                  std::span<const Receipt> receipts,uint64_t generation,std::string& error) {
+  if(source_pin!=pin||!generation){error="FXO admission requires pinned source and held nonzero frozen generation";return false;}
+  std::map<std::string_view,const Receipt*> proofs;
+  for(const auto& receipt:receipts) if(!proofs.emplace(receipt.family,&receipt).second) {
+    error="duplicate FXO coverage receipt: "+std::string(receipt.family);return false;
+  }
+  std::vector<std::string_view> sorted(census.begin(),census.end());std::sort(sorted.begin(),sorted.end());
+  std::string missing;
+  for(std::size_t i=0;i<sorted.size();++i) {
+    const auto name=sorted[i];const auto rule=classify(name);
+    std::string_view reason;
+    if(i&&name==sorted[i-1]) reason="duplicate native census identity";
+    else if(rule.kind==Kind::unknown) reason="unknown initialized FXO";
+    else if(rule.kind==Kind::unreviewed) reason="unreviewed initialized FXO";
+    else if(rule.kind==Kind::guest_state) reason="guest state lacks reviewed projection";
+    else if(rule.kind==Kind::projected) {
+      const auto it=proofs.find(name);
+      if(it==proofs.end()||!it->second->complete||it->second->generation!=generation||!it->second->words)
+        reason="missing/incomplete/stale typed FXO projection";
+    }
+    else if(rule.kind!=Kind::host_diagnostic) reason="unsupported FXO admission category";
+    if(!reason.empty()) {
+      if(!missing.empty())missing+="; ";
+      missing+=std::string(name)+": "+std::string(reason);
+    }
+  }
+  error=std::move(missing);return error.empty();
+}
+} // namespace emucap_rpcs3::fxo_admission
