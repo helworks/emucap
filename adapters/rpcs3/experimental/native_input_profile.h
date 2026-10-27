@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
+#ifndef EMUCAP_RPCS3_NATIVE_INPUT_PROFILE_V1_H
+#define EMUCAP_RPCS3_NATIVE_INPUT_PROFILE_V1_H
 #include "emucap_rpcs3_pad_state.h"
 #include <mutex>
 #include <memory>
@@ -28,6 +30,20 @@ public:
     void revoke();
 };
 bool requested();
+inline constexpr const char* runtime_abi="emucap-private-input-before-backup-v1";
+bool select_before_backup_v1(std::string& error);
+bool confirm_static_seal_v1(std::string& error);
+void finish_birth_v1(pad_thread&);
+// Serialize the real SaveSettings body with selection. Ordinary cold-init save
+// is allowed before selection; every later settings save is unsupported.
+class ConfigWriterV1
+{
+    std::unique_lock<std::mutex> lock_;
+public:
+    ConfigWriterV1();
+    ConfigWriterV1(const ConfigWriterV1&)=delete;
+    ConfigWriterV1& operator=(const ConfigWriterV1&)=delete;
+};
 // Used only to initialize newly constructed Native backing, never at capture.
 pad_state::Data neutral_birth_data_v1();
 // One actual Native device factory, shared by the worker and SDK regression.
@@ -60,3 +76,4 @@ struct Reader
     static void initialize(pad_thread&);
 };
 }
+#endif

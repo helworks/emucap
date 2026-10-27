@@ -83,13 +83,93 @@ void BirthSeal::revoke() {std::lock_guard lock(mutex_);poisoned_=true;}
 #include "Emu/Cell/Modules/cellPad.h"
 #include "Emu/system_config.h"
 #include "Utilities/Thread.h"
+#include "native_profile.h"
+#include "native_scheduler.h"
+#include "private_input_config_v1.h"
+#include "util/yaml.hpp"
+#include "Crypto/sha256.h"
 #include <bit>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <filesystem>
+#include <stdexcept>
 
 namespace emucap_rpcs3::native_input_profile
 {
 namespace
 {
 thread_local bool creator=false;
+struct Bootstrap
+{
+    std::mutex mutex;
+    unsigned stage=0,sequence=0;
+    int directory=-1,receipt=-1;
+    std::string full_configuration,input_configuration;
+};
+Bootstrap& bootstrap(){static auto* value=new Bootstrap;return *value;}
+std::string sha256(std::string_view bytes)
+{
+    unsigned char hash[32];
+    if(mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(bytes.data()),bytes.size(),hash,0))
+        throw std::runtime_error("private input SHA256 failed");
+    static constexpr char digits[]="0123456789abcdef";std::string out;
+    for(auto byte:hash){out+=digits[byte>>4];out+=digits[byte&15];}return out;
+}
+void write_all(int fd,std::string_view value)
+{
+    while(!value.empty())
+    {
+        const auto written=::write(fd,value.data(),value.size());
+        if(written<=0) throw std::runtime_error("private input evidence write failed");
+        value.remove_prefix(static_cast<std::size_t>(written));
+    }
+}
+std::string read_at(int directory,const char* name)
+{
+    const int fd=::openat(directory,name,O_RDONLY|O_NOFOLLOW);
+    if(fd<0)throw std::runtime_error("missing private input frozen file");
+    struct stat info{};std::string bytes;
+    try
+    {
+        if(fstat(fd,&info)||!S_ISREG(info.st_mode)||info.st_nlink!=1||info.st_size<0||info.st_size>1024*1024)
+            throw std::runtime_error("unsafe private input frozen file");
+        char buffer[8192];
+        for(;;){const auto count=::read(fd,buffer,sizeof(buffer));if(count<0)throw std::runtime_error("private input read");
+            if(!count)break;bytes.append(buffer,static_cast<std::size_t>(count));
+            if(bytes.size()>1024*1024)throw std::runtime_error("private input byte bound");}
+        ::close(fd);return bytes;
+    }
+    catch(...){::close(fd);throw;}
+}
+int open_directory(const std::filesystem::path& path)
+{
+    if(!path.is_absolute())throw std::runtime_error("private input path is not absolute");
+    int fd=::open("/",O_RDONLY|O_DIRECTORY);
+    try
+    {
+        for(const auto& part:path.relative_path())
+        {
+            if(part==".."||part==".")throw std::runtime_error("private input path traversal");
+            const int next=::openat(fd,part.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+            if(next<0)throw std::runtime_error("private input directory alias/missing");
+            ::close(fd);fd=next;
+        }
+        return fd;
+    }
+    catch(...){::close(fd);throw;}
+}
+void snapshot(Bootstrap& state,const char* name,const std::string& bytes)
+{
+    const int fd=::openat(state.directory,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+    if(fd<0)throw std::runtime_error("duplicate/unsafe Native config snapshot");
+    try{write_all(fd,bytes);::close(fd);}catch(...){::close(fd);throw;}
+}
+void event(Bootstrap& state,const char* name,const std::string& fields="")
+{
+    write_all(state.receipt,"{\"schema\":1,\"abi\":\""+std::string(runtime_abi)+"\",\"sequence\":"+
+        std::to_string(++state.sequence)+",\"event\":\""+name+"\",\"admission\":false"+fields+"}\n");
+}
 std::string actual_configuration()
 {
     // Keep exact bytes, including input mapping/history settings. The private
@@ -116,9 +196,85 @@ template<class S,class D> void copy_float_bits(const S& source,D& destination)
     for(std::size_t i=0;i<destination.size();++i) destination[i]=std::bit_cast<std::uint32_t>(source[i]);
 }
 }
+extern "C" [[gnu::used,gnu::retain]] const char* emucap_private_input_abi_v1(){return runtime_abi;}
+ConfigWriterV1::ConfigWriterV1()
+{
+    if(!requested())return;
+    auto& state=bootstrap();lock_=std::unique_lock<std::mutex>(state.mutex);
+    if(state.stage || !thread_ctrl::is_main())unsupported("settings writer after selection/foreign thread");
+}
+bool select_before_backup_v1(std::string& error)
+{
+    if(!requested()){error.clear();return true;}
+    auto& state=bootstrap();std::lock_guard lock(state.mutex);
+    try
+    {
+        if(state.stage || Emu.HasGui() || Emu.IsRunning() || Emu.IsPaused() || Emu.DeserialManager() ||
+           !thread_ctrl::is_main() || pad::g_pad_thread.load() || pad::g_started.load() ||
+           !native_profile::requested() || !native_scheduler::enabled())
+            throw std::runtime_error("private input requires actual no-GUI main-thread pre-birth phase");
+        if(g_cfg.video.renderer.get()!=video_renderer::vulkan ||
+           g_cfg.video.vk.asynchronous_scheduler.get()!=vk_gpu_scheduler_mode::safe)
+            throw std::runtime_error("private input requires Vulkan/safe scheduler before seal/backend birth");
+        const char* manifest_name=std::getenv("EMUCAP_RPCS3_PRIVATE_INPUT_MANIFEST");
+        const char* generation=std::getenv("EMUCAP_GENERATION_HOME");
+        if(!manifest_name||!generation)throw std::runtime_error("private input frozen generation missing");
+        const std::filesystem::path path(manifest_name);
+        if(path.filename()!="manifest.json" || path.parent_path().parent_path()!=std::filesystem::path(generation))
+            throw std::runtime_error("private input generation binding differs");
+        state.directory=open_directory(path.parent_path());
+        const auto raw=read_at(state.directory,"manifest.json");
+        auto [manifest,parse_error]=yaml_load(raw);
+        if(!parse_error.empty() || manifest["schema"].as<unsigned>()!=1 || manifest["profile"].as<std::string>()!="digital-v1" ||
+           manifest["generation"].as<std::string>()!=generation || manifest["bundle"].as<std::string>()!=path.parent_path().string() ||
+           manifest["source_wired"].as<bool>() || manifest["native_bootstrap_proven"].as<bool>() || manifest["admission_supported"].as<bool>() ||
+           g_cfg.name!=(path.parent_path()/"emucap-rpcs3.yml").string())
+            throw std::runtime_error("private input Native manifest/config binding differs");
+        std::string io_policy,input_policy;
+        for(const char* name:{"emucap-rpcs3.yml","input-config.yml","io-policy.yml"})
+        {
+            const auto bytes=read_at(state.directory,name);const auto record=manifest["files"][name];
+            if(record["length"].as<std::size_t>()!=bytes.size() || record["sha256"].as<std::string>()!=sha256(bytes))
+                throw std::runtime_error("private input frozen bytes diverged");
+            if(std::strcmp(name,"input-config.yml")==0)input_policy=bytes;
+            if(std::strcmp(name,"io-policy.yml")==0)io_policy=bytes;
+        }
+        state.receipt=::openat(state.directory,"native-bootstrap.jsonl",O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+        if(state.receipt<0)throw std::runtime_error("private input receipt already exists/unsafe");
+        private_input_config_v1::Prepared selected;
+        if(!private_input_config_v1::load_existing(g_cfg.io,g_cfg_input,io_policy,input_policy,selected,error))
+            throw std::runtime_error(error);
+        // All mutations are confined to this actual pre-birth Source seam;
+        // parse/allocation failure returns boot-restricted before FXO creators.
+        state.full_configuration=g_cfg.to_string();state.input_configuration=g_cfg_input.to_string();
+        snapshot(state,"native-full-config.yml",state.full_configuration);
+        snapshot(state,"native-full-input.yml",state.input_configuration);
+        event(state,"config_selected",",\"no_gui\":true,\"main_thread\":true,\"pad_published\":false,\"pad_started\":false,\"runtime_selector_uses_existing_nodes\":true,\"full_config_sha256\":\""+
+            sha256(state.full_configuration)+"\",\"full_input_sha256\":\""+sha256(state.input_configuration)+"\"");
+        state.stage=1;error.clear();return true;
+    }
+    catch(const std::exception& exception)
+    {
+        error=exception.what();std::fprintf(stderr,"[emucap-private-input] bootstrap rejected before birth: %s\n",error.c_str());
+        return false;
+    }
+}
+bool confirm_static_seal_v1(std::string& error)
+{
+    if(!requested()){error.clear();return true;}
+    auto& state=bootstrap();std::lock_guard lock(state.mutex);native_profile::Receipt receipt;
+    if(state.stage!=1 || !native_profile::read(receipt,error) || g_cfg.to_string()!=state.full_configuration ||
+       g_cfg_input.to_string()!=state.input_configuration || pad::g_pad_thread.load() || pad::g_started.load())
+    {error="private input actual static seal/config/birth ordering failed";return false;}
+    event(state,"static_profile_sealed",",\"actual_profile_reader\":true");state.stage=2;error.clear();return true;
+}
 CreatorV1::CreatorV1()
 {
     if(!requested()) return;
+    auto& state=bootstrap();std::lock_guard lock(state.mutex);
+    native_profile::Receipt receipt;std::string profile_error;
+    if(state.stage!=2 || !native_profile::read(receipt,profile_error) || g_cfg.to_string()!=state.full_configuration ||
+       g_cfg_input.to_string()!=state.input_configuration)unsupported("Creator before actual input/static seal");
     if(creator || pad::g_pad_thread.load() || pad::g_started.load()) unsupported("creator already born");
     require_resolved_profile();std::string error;
     if(!seal().establish(actual_configuration(),error)) unsupported(error.c_str());
@@ -131,6 +287,9 @@ void claim_birth_v1(pad_thread* object,void* qt_thread,void* window)
     if(!creator || qt_thread || window) unsupported("foreign Pad creator/Qt lifetime");
     std::string error;
     if(!seal().claim(object,actual_configuration(),error)) unsupported(error.c_str());
+    auto& state=bootstrap();std::lock_guard lock(state.mutex);
+    if(pad::g_pad_thread.load())unsupported("Pad published before claim");
+    event(state,"claim_before_publish",",\"actual_global_null\":true");state.stage=3;
 }
 void retire_v1(pad_thread* object)
 {
@@ -184,6 +343,17 @@ void Reader::initialize(pad_thread& object)
         object.m_pads_connected[i]=i==0;
     }
     object.m_info.now_connect=1;
+    if(!object.m_pads[0]->is_connected())unsupported("private port zero not connected");
+    for(std::size_t i=0;i<object.m_pads.size();++i)
+    {
+        if(object.m_pads[i]->is_connected()!=(i==0) || object.m_pads_connected[i]!=(i==0))
+            unsupported("private actual player order/connection");
+        for(std::size_t axis=4;axis<8;++axis)
+            if(object.m_pads[i]->data.button[axis]!=128)unsupported("private actual backing not neutral");
+    }
+    auto& state=bootstrap();std::lock_guard audit_lock(state.mutex);
+    if(state.stage!=3)unsupported("private backing birth ordering");
+    event(state,"backing_ready",",\"port0_connected\":true,\"absent_backings\":6,\"analog\":[128,128,128,128]");state.stage=4;
 }
 bool run_private_v1(pad_thread& object)
 {
@@ -195,6 +365,18 @@ bool run_private_v1(pad_thread& object)
     // destruction. In particular, never call state(): it drains opaque tasks.
     // This is not a pending-task/continuation receipt; admission stays false.
     return true;
+}
+void finish_birth_v1(pad_thread& object)
+{
+    if(!requested())return;
+    // No Native/sidecar mutex is held across the actual Native worker join.
+    const auto& worker=static_cast<const named_thread<pad_thread>&>(object);
+    worker.operator()();
+    auto& state=bootstrap();std::lock_guard lock(state.mutex);std::string error;
+    if(static_cast<thread_state>(worker)!=thread_state::finished || !seal().owns(&object,error) ||
+       pad::g_pad_thread.load()!=&object || !pad::g_started.load() || state.stage!=4)
+        unsupported("actual private worker not finished/retained");
+    event(state,"worker_finished",",\"actual_named_thread_finished\":true,\"actual_global_matches\":true,\"started\":true");state.stage=5;
 }
 
 #define COPY(name) destination.name=source.name
