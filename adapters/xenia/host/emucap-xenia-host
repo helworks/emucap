@@ -30,7 +30,14 @@ cd "$HOME_DIR"
 # Deterministic mode (apply-det-hooks.py): emulated guest time, synchronous command processor,
 # controlled start. EMUCAP_XENIA_DETERMINISTIC=0 runs Xenia's host-timed behaviour instead.
 export EMUCAP_XENIA_DETERMINISTIC="${EMUCAP_XENIA_DETERMINISTIC:-1}"
+DETERMINISTIC_GPU_ARGS=()
+if [ "$EMUCAP_XENIA_DETERMINISTIC" != 0 ]; then
+  # Select final shaders before drawing; native completion never chooses a
+  # placeholder or delays startup shader visibility at a guest boundary.
+  DETERMINISTIC_GPU_ARGS=(--async_shader_compilation=false --vulkan_pipeline_creation_threads=0)
+fi
 exec "$XENIA" \
+  "${DETERMINISTIC_GPU_ARGS[@]}" \
   --storage_root="$STORAGE" --content_root="$STORAGE/content" --cache_root="$STORAGE/cache" \
   --gpu=vulkan --apu=nop --hid=nop --discord=false --mute=true \
   --log_file="$HOME_DIR/xenia.log" \
