@@ -13,11 +13,11 @@ struct State {std::uint32_t guest_id=0;Words words;};
 // the native core's separately required logical wait/auxiliary state witness.
 // No guest suspend/return/signal/exit flag is removed. Unknown future bits fail.
 constexpr std::uint32_t guest_flags = (1u<<0)|(1u<<1)|(1u<<3)|(1u<<5)|(1u<<6)|
-    (1u<<7)|(1u<<8)|(1u<<10)|(1u<<11)|(1u<<13)|(1u<<14)|(1u<<15);
+    (1u<<7)|(1u<<8)|(1u<<9)|(1u<<10)|(1u<<11)|(1u<<13)|(1u<<14)|(1u<<15);
 constexpr std::uint32_t physical_flags = (1u<<2)|(1u<<12)|(1u<<16);
-// suspend_all work, outstanding VM unlock obligations and debugger controls
+// suspend_all work and debugger controls
 // have no continuation projection in the managed static profile.
-constexpr std::uint32_t unsupported_flags=(1u<<4)|(1u<<9)|(1u<<17)|(1u<<18);
+constexpr std::uint32_t unsupported_flags=(1u<<4)|(1u<<17)|(1u<<18);
 struct Policy {
   bool logical_waits_observed=false;
   bool host_reservation_cache_disabled=false;
@@ -39,10 +39,16 @@ bool capture(const Ppu& ppu,const Policy& policy,ResolvePpu&& resolve_ppu,
   if(!ppu.id)return detail::fail(error,"PPU control has no guest ID");
   const auto flags=static_cast<std::uint32_t>(ppu.state.load());
   if(flags & ~(guest_flags|physical_flags|unsupported_flags))return detail::fail(error,"unknown native PPU state flag");
-  if(flags & unsupported_flags)return detail::fail(error,"PPU has unresolved suspend-all, VM-unlock or debugger work");
-  if(ppu.optional_savestate_state)return detail::fail(error,"native PPU deserialization payload is outside replay profile");
+  if(flags & unsupported_flags)return detail::fail(error,"PPU has unresolved suspend-all or debugger work");
+  // The ordinary native constructor allocates a pristine writer. Merely
+  // retaining that empty object is not an active native save/load operation.
+  const auto* serial=ppu.optional_savestate_state.get();
+  if(serial && (!serial->is_writing() || !serial->data.empty() || serial->pos ||
+      serial->data_offset || serial->m_file_handler || serial->m_max_data!=~std::size_t{0}))
+    return detail::fail(error,"nonpristine native PPU serialization state is outside replay profile");
   State out{ppu.id,{}};
   detail::word(out,"schema",1);detail::word(out,"flags",flags&guest_flags);
+  detail::word(out,"native_serial.pristine_present",serial!=nullptr);
   const auto priority=ppu.prio.load();
   detail::word(out,"priority",static_cast<std::uint64_t>(static_cast<std::int64_t>(priority.prio)));
   detail::word(out,"priority.order",static_cast<std::uint64_t>(static_cast<std::int64_t>(priority.order)));

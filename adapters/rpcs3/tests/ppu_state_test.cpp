@@ -2,6 +2,7 @@
 #ifdef EMUCAP_PPU_NATIVE_TEST
 #include "stdafx.h"
 #include "Emu/Cell/PPUThread.h"
+#include "util/serialization.hpp"
 #endif
 #include "emucap_rpcs3_ppu_state.h"
 #include <array>
@@ -37,7 +38,13 @@ struct Ppu {
   std::int32_t cancel_sleep=-2;
   bool is_interrupt_thread=false,interrupt_thread_executing=false,stop_flag_removal_protection=false;
   bool loaded_from_savestate=false,ack_suspend=false,use_full_rdata=true;
-  std::shared_ptr<int> optional_savestate_state;
+  struct Serial {
+    bool writing=true;std::vector<unsigned char> data;
+    std::size_t data_offset=0,pos=0,m_max_data=~std::size_t{0};
+    std::unique_ptr<int> m_file_handler;
+    bool is_writing()const{return writing;}
+  };
+  std::shared_ptr<Serial> optional_savestate_state;
   Ppu* next_cpu=nullptr;Ppu* next_ppu=nullptr;
   std::uint32_t raddr=0x10080,res_cached=0x10080,res_notify=0x10080,res_notify_postpone_streak=3,jm_mask=0x7f800000;
   std::byte rdata[128]{};
@@ -88,7 +95,24 @@ void run(){
   source.state.value=1u<<18;
   check(!p::capture(source,policy,refs,resolve,repeat,error),"debugger stepping is explicitly unsupported");
   source.state.value=1u<<9;
-  check(!p::capture(source,policy,refs,resolve,repeat,error),"pending VM unlock obligation cannot be discarded");
+  check(p::capture(source,policy,refs,resolve,repeat,error),"VM passive-lock reacquire obligation is represented");
+  bool memory_flag=false;
+  for(const auto& [name,value]:repeat.words)if(name=="flags")memory_flag=(value&(1u<<9))!=0;
+  check(memory_flag,"VM reacquire bit retained exactly");
+  source.state.value=0;
+  source.optional_savestate_state=std::make_shared<Ppu::Serial>();
+  check(p::capture(source,policy,refs,resolve,repeat,error),"ordinary native pristine writer is permitted");
+  first=repeat;
+  source.optional_savestate_state->data.push_back(1);
+  check(!p::capture(source,policy,refs,resolve,repeat,error)&&equal(first,repeat),"nonempty native serial state rejected atomically");
+  source.optional_savestate_state->data.clear();source.optional_savestate_state->writing=false;
+  check(!p::capture(source,policy,refs,resolve,repeat,error),"native deserialization mode rejected");
+  source.optional_savestate_state->writing=true;source.optional_savestate_state->pos=1;
+  check(!p::capture(source,policy,refs,resolve,repeat,error),"native serialized position must remain pristine");
+  source.optional_savestate_state->pos=0;source.optional_savestate_state->data_offset=1;
+  check(!p::capture(source,policy,refs,resolve,repeat,error),"native data offset cannot be omitted");
+  source.optional_savestate_state->data_offset=0;source.optional_savestate_state->m_file_handler=std::make_unique<int>(0);
+  check(!p::capture(source,policy,refs,resolve,repeat,error),"native file-backed serial state rejected");
 }
 #ifdef EMUCAP_PPU_NATIVE_TEST
 static_assert((p::guest_flags|p::physical_flags|p::unsupported_flags)==(1u<<static_cast<unsigned>(cpu_flag::__bitset_enum_max))-1);
