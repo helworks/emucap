@@ -58,7 +58,7 @@ receipt are preserved under `rpcs3-rsx-native-source-2/manifest.json` and
 `rpcs3-rsx-reference-real2-receipt.json` in the workspace evidence directory.
 This profile requires a single RSX owner, atomic FIFO fetch and zero driver
 wake delay. An unresolved label rejects before the native host wait. General
-GPU waits, flip handlers, Vulkan/menu, complete witnesses and replay remain open.
+GPU waits, flip handlers, complete GPU/device witnesses and replay remain open.
 
 The same binary also renders the Helengine menu with Vulkan. Two fresh processes
 agree on every returned state field and PNG at entry and frames 1, 2 and 60;
