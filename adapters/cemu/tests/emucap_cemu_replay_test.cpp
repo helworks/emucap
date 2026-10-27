@@ -34,6 +34,15 @@ int main() {
   auto truncated = encode_log(2, 123, {{0, 1, 0x10000000, {1, 2}}});
   truncated.pop_back();
   check(!accepts(truncated), "truncated writes are rejected");
+  uint64_t frame = 0, memory = 0, cpu = 0;
+  std::vector<LoggedInput> log;
+  std::string error;
+  check(decode_log(encode_log(2, 123, {}, 0x123456789abcdef0ULL), frame, memory, log, error, &cpu)
+        && frame == 2 && memory == 123 && cpu == 0x123456789abcdef0ULL,
+        "CPU/context digest round trips independently of RAM digest");
+  auto legacy = encode_log(2, 123, {});
+  legacy[7] = '1';
+  check(!accepts(legacy), "legacy states cannot bypass mandatory PPC validation");
   if (failures) return 1;
   std::puts("emucap_cemu_replay_test: ok");
 }

@@ -38,10 +38,12 @@ bool emucap_det_gpu_in_turn();
 // ---- IOSU accounting --------------------------------------------------------------------------
 
 // IOS message queue traffic and service-thread activity, so the CPU can wait until IOSU is idle.
-void emucap_det_ios_message_sent();
+uint64_t emucap_det_ios_message_sent(); // returns the global logical dispatch ticket
+void emucap_det_ios_register_cpu();
+void emucap_det_ios_require_owner();
 void emucap_det_ios_receive_enter();   // a thread enters IOS_ReceiveMessage
-void emucap_det_ios_receive_got();     // ...and returns with a message
-void emucap_det_legacy_ioctl(int delta);
+void emucap_det_ios_receive_got(uint64_t ticket); // acquire FIFO service ownership
+[[noreturn]] void emucap_det_unsupported(const char* operation);
 // CPU thread, after every HLE call: if the call handed work to IOSU, wait until IOSU went idle,
 // so replies land at the instruction that sent the request, not whenever a host thread got to it.
 void emucap_det_after_hle();

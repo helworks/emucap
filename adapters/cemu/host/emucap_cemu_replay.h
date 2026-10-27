@@ -14,7 +14,7 @@ struct LoggedInput {
 	std::vector<uint8_t> data;
 };
 
-constexpr char kReplayMagic[8] = {'C', 'E', 'M', 'U', 'R', 'P', 'L', '1'};
+constexpr char kReplayMagic[8] = {'C', 'E', 'M', 'U', 'R', 'P', 'L', '2'};
 
 inline void put64(std::vector<uint8_t>& out, uint64_t v) { for (int i = 0; i < 8; i++) out.push_back((uint8_t)(v >> (8 * i))); }
 inline void put32(std::vector<uint8_t>& out, uint32_t v) { for (int i = 0; i < 4; i++) out.push_back((uint8_t)(v >> (8 * i))); }
@@ -33,10 +33,11 @@ inline bool get32(const std::vector<uint8_t>& in, size_t& at, uint32_t& v) {
 	return true;
 }
 
-inline std::vector<uint8_t> encode_log(uint64_t frame, uint64_t digest, const std::vector<LoggedInput>& log) {
+inline std::vector<uint8_t> encode_log(uint64_t frame, uint64_t digest, const std::vector<LoggedInput>& log, uint64_t cpu_digest = 0) {
 	std::vector<uint8_t> out(kReplayMagic, kReplayMagic + 8);
 	put64(out, frame);
 	put64(out, digest);
+	put64(out, cpu_digest);
 	put64(out, log.size());
 	for (const auto& e : log) {
 		put64(out, e.frame);
@@ -48,11 +49,12 @@ inline std::vector<uint8_t> encode_log(uint64_t frame, uint64_t digest, const st
 	return out;
 }
 
-inline bool decode_log(const std::vector<uint8_t>& in, uint64_t& frame, uint64_t& digest, std::vector<LoggedInput>& log, std::string& error) {
-	if (in.size() < 8 || std::memcmp(in.data(), kReplayMagic, 8) != 0) { error = "not a Cemu input-log savestate"; return false; }
+inline bool decode_log(const std::vector<uint8_t>& in, uint64_t& frame, uint64_t& digest, std::vector<LoggedInput>& log, std::string& error, uint64_t* cpu_digest = nullptr) {
+	if (in.size() < 8 || std::memcmp(in.data(), kReplayMagic, 8) != 0) { error = "not a Cemu v2 input-log savestate (PPC validation required)"; return false; }
 	size_t at = 8;
-	uint64_t count = 0;
-	if (!get64(in, at, frame) || !get64(in, at, digest) || !get64(in, at, count)) { error = "truncated savestate header"; return false; }
+	uint64_t count = 0, cpu = 0;
+	if (!get64(in, at, frame) || !get64(in, at, digest) || !get64(in, at, cpu) || !get64(in, at, count)) { error = "truncated savestate header"; return false; }
+	if (cpu_digest) *cpu_digest = cpu;
 	if (count > (in.size() - at) / 17) { error = "truncated savestate log"; return false; }
 	log.clear();
 	for (uint64_t i = 0; i < count; i++) {

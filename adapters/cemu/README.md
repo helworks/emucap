@@ -32,13 +32,24 @@ gated on `EMUCAP_DETERMINISTIC`, which the wrapper sets for managed launches:
   from guest time and delivered at the start of a turn. Occlusion queries and texture readbacks
   are always waited for, so their results reach guest memory at a point fixed by the command
   stream.
-- IOSU: after a guest IPC submission, after every HLE call and at every scheduler pass the CPU
-  waits until every IOS message queue is drained and every IOSU service thread waits for work
-  again; IOSU timers fire from guest time. A reply therefore always lands at the same guest
-  instruction.
+- IOSU: kernel messages and legacy IOCTLs share a logical FIFO dispatcher. Only the oldest
+  submitted ticket owns service work; ownership is released before a blocking/next ready
+  receive or after legacy completion. Dispatch waits never hold the IOS global mutex. After
+  IPC/HLE and at scheduler passes the CPU waits for the queue and active owner to drain.
+  IOSU timers fire from guest time. Missing ownership, delayed external replies, multiple
+  consumers of a service queue, full blocking sends and legacy timed receives fail explicitly.
 - AX audio frames are queued every 3 ms of guest time regardless of the host audio device.
 - The RTC origin is `EMUCAP_FIXED_TIME` (default 1700000000) in UTC, and the account UUID comes
   from a fixed seed.
+- Host-driven vsync enable/callback paths are suppressed in deterministic mode. IOSU services
+  retain their ticket across polling/invalid receives; ready receives acquire their next FIFO
+  ticket. NFC removal's 1500 ms duration counts guest milliseconds.
+- The managed deterministic profile is offline. Online availability is false; FPD session,
+  notification and expiry work and NIM downloads are disabled. ACT network lookup/token, raw
+  socket/DNS, HTTP request creation, BOSS network tasks/waits and NFC file insertion fail
+  explicitly. VPAD exposes recorded buttons and neutral sensor values independently of host
+  focus/polling; rumble is a deterministic no-op. WPAD and microphone are unavailable, and
+  host microphone samples are discarded.
 - `EMUCAP_DET_TRACE=1` logs the determinism counters at every scheduler pass, IOSU message and
   frame boundary to stderr, so two runs can be diffed to the first diverging pass.
 
@@ -51,22 +62,37 @@ None for unencrypted homebrew (`.wuhb`, `.rpx`). Encrypted titles need the opera
 
 - Needs an X display (Xvfb works); OpenGL renderer.
 - `step` counts TV buffer swaps the GPU makes during its turns. A frozen stop parks the GPU thread
-  at the swap; because the CPU only runs between GPU turns, that stops the whole machine.
+  at the swap while the CPU scheduler waits for that turn to end; tracked IOSU work has settled.
 - `launch(start_frozen: true)` parks on the CPU scheduler thread before the first guest
   instruction.
-- A `start_frozen` cold boot followed by the same inputs gives identical screenshots and guest
-  memory in every launch. The interpreter is slow (about 10 frames per second for the demo disc
-  menu under llvmpipe).
+- Repeated controlled boots/replays are validated with a homebrew fixture. This does not prove
+  general console determinism. Tracked IOSU work is serialized and the external event sources
+  above are disabled/rejected; unreviewed hardware paths and broader title/driver combinations
+  still need coverage. Fixed external media remains an explicit replay constraint.
 - In deterministic mode, savestates record inputs and memory writes from the controlled start.
   `load_state` restarts Cemu with a fresh profile, replays to the saved frame, and verifies a
-  digest of accessible MEM1/MEM2 before returning frozen. Restoring takes about as long as the
+  digest of accessible MEM1/MEM2 **and** a canonical PPC context/cycle digest before returning frozen. Restoring takes about as long as the
   original run. The Control connection remains active throughout the replay.
 - Files use the current game and deterministic settings; external media is not restored. A
   replay whose memory digest differs exits with an explicit divergence error instead of claiming
-  a restored state. CPU register capture is not implemented; `get_state` has no PPC registers.
+  a restored state. `CEMURPL2` payloads require PPC validation; older v1 payloads are rejected
+  explicitly. The outer producer savestate container is unchanged.
+- Deterministic `get_state` exposes real saved Cafe usermode PPC contexts, copied under the
+  scheduler lock before each GPU turn and controlled entry. The default bank is the last
+  yielded thread (lowest active guest address at entry): PC, r0..r31, CR/LR/CTR/XER, FPSCR,
+  raw paired FP banks, GQR0..7 and UPIR. `cpu.thread.<guest-address>.*` contains every active
+  context in address order; instruction count, cycles, TB and DEC bases are also captured.
+  This is the interpreter's virtualized guest-thread register bank, not a low-level snapshot
+  of all Espresso hardware. Host pointers, padding and JIT scratch are excluded.
 - The wrapper turns off Cemu's overlay and notifications so the read-back frame holds only guest
   output.
 - Buttons: `a b x y left right up down zl zr l r plus minus` (Wii U GamePad, port 0).
 - Memory: `vm`, the guest effective address space (MEM2 at 0x10000000, MEM1 at 0xF4000000);
   inaccessible ranges fail.
 - `screenshot` is the TV output read back before the swap.
+
+Native checks: `bash adapters/cemu/tests/test-cpu.sh`,
+`bash adapters/cemu/tests/test-replay.sh`, `bash adapters/cemu/tests/test-ios.sh`,
+`python3 adapters/cemu/tests/test-det-hooks.py`, and `python3 adapters/cemu/tests/test-det-policies.py`.
+The latter compiles exact transformed function bodies with stub dependencies and checks both
+baseline failure and fixed behavior; it is not a full-console integration test.

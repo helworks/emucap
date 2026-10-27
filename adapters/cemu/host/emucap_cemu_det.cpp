@@ -28,6 +28,8 @@
 
 #include "Common/precompiled.h"
 #include "emucap_cemu_det.h"
+#include "emucap_cemu.h"
+#include "emucap_cemu_ios.h"
 
 #include "Cafe/HW/Latte/Core/Latte.h"
 #include "Cafe/HW/Espresso/Const.h"
@@ -37,6 +39,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <mutex>
+#include <thread>
 
 void LatteTiming_signalVsync();
 void LatteQuery_UpdateFinishedQueries();
@@ -84,16 +87,15 @@ namespace
 
 	// IOSU activity.
 	std::mutex s_ios_mutex;
-	std::condition_variable s_ios_cv;
+	emucap_cemu_ios::Dispatch s_ios_dispatch;
 	int64_t s_ios_queued = 0;
 	int64_t s_ios_active = 0;
-	int64_t s_legacy_pending = 0;
-	thread_local bool t_ios_active = false;
+	std::thread::id s_cpu_thread;
+	thread_local uint64_t t_ios_ticket = 0;
 
 	void ios_wait_quiet()
 	{
-		std::unique_lock lock(s_ios_mutex);
-		s_ios_cv.wait(lock, [] { return s_ios_queued <= 0 && s_ios_active <= 0 && s_legacy_pending <= 0; });
+		s_ios_dispatch.wait_quiet();
 	}
 
 	// GPU thread, holding a fresh turn: deliver what became due while the CPU ran.
@@ -143,6 +145,7 @@ int64_t emucap_det_unix_time()
 
 void emucap_det_gpu_turn()
 {
+	emucap_cemu_publish_cpu();
 	std::unique_lock lock(s_turn_mutex);
 	s_turn_cv.wait(lock, [] { return s_gpu_registered; });
 	s_gpu_turn = true;
@@ -215,49 +218,62 @@ void emucap_det_ios_settle()
 void emucap_det_after_hle()
 {
 	s_hle_calls++;
-	std::unique_lock lock(s_ios_mutex);
-	if (emucap_det_trace_on() && !(s_ios_queued <= 0 && s_ios_active <= 0 && s_legacy_pending <= 0))
-		std::fprintf(stderr, "[emucap-det] hle-wait instr %llu q %lld a %lld l %lld\n", (unsigned long long)g_emucap_det_instructions,
-			(long long)s_ios_queued, (long long)s_ios_active, (long long)s_legacy_pending);
-	s_ios_cv.wait(lock, [] { return s_ios_queued <= 0 && s_ios_active <= 0 && s_legacy_pending <= 0; });
+	ios_wait_quiet();
 }
 
-void emucap_det_ios_message_sent()
+[[noreturn]] void emucap_det_unsupported(const char* operation)
+{
+	std::fprintf(stderr, "[emucap] deterministic mode rejects unsupported external/device operation: %s\n", operation);
+	std::fflush(stderr);
+	std::_Exit(70);
+}
+
+void emucap_det_ios_register_cpu()
 {
 	std::lock_guard lock(s_ios_mutex);
+	s_cpu_thread = std::this_thread::get_id();
+}
+
+uint64_t emucap_det_ios_message_sent()
+{
+	std::lock_guard lock(s_ios_mutex);
+	if (s_cpu_thread != std::thread::id{} && std::this_thread::get_id() != s_cpu_thread && !t_ios_ticket)
+		emucap_det_unsupported("IOSU message from a host thread without logical service ownership");
 	s_ios_queued++;
 	s_ios_messages++;
 	if (emucap_det_trace_on())
 		std::fprintf(stderr, "[emucap-det] ios-send instr %llu q %lld a %lld\n", (unsigned long long)g_emucap_det_instructions,
 			(long long)s_ios_queued, (long long)s_ios_active);
+	return s_ios_dispatch.enqueue();
+}
+
+void emucap_det_ios_require_owner()
+{
+	std::lock_guard lock(s_ios_mutex);
+	if (!t_ios_ticket && std::this_thread::get_id() != s_cpu_thread)
+		emucap_det_unsupported("IOSU reply from a host thread without logical service ownership");
 }
 
 void emucap_det_ios_receive_enter()
 {
-	if (!t_ios_active)
+	if (!t_ios_ticket)
 		return;
-	t_ios_active = false;
 	std::lock_guard lock(s_ios_mutex);
 	s_ios_active--;
-	s_ios_cv.notify_all();
+	try { s_ios_dispatch.release(t_ios_ticket); }
+	catch (const std::exception& e) { emucap_det_unsupported(e.what()); }
+	t_ios_ticket = 0;
 }
 
-void emucap_det_ios_receive_got()
+void emucap_det_ios_receive_got(uint64_t ticket)
 {
-	t_ios_active = true;
+	if (t_ios_ticket) emucap_det_unsupported("nested IOSU dispatch retained service ownership");
+	try { s_ios_dispatch.acquire(ticket); }
+	catch (const std::exception& e) { emucap_det_unsupported(e.what()); }
 	std::lock_guard lock(s_ios_mutex);
 	s_ios_queued--;
+	t_ios_ticket = ticket;
 	s_ios_active++;
-	s_ios_cv.notify_all();
-}
-
-void emucap_det_legacy_ioctl(int delta)
-{
-	std::lock_guard lock(s_ios_mutex);
-	s_legacy_pending += delta;
-	if (emucap_det_trace_on())
-		std::fprintf(stderr, "[emucap-det] legacy %d instr %llu\n", delta, (unsigned long long)g_emucap_det_instructions);
-	s_ios_cv.notify_all();
 }
 
 // Diagnostics: EMUCAP_DET_TRACE=1 logs the determinism counters (instructions, idle time, IOSU

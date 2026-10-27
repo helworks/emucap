@@ -16,3 +16,7 @@ bool emucap_cemu_active();
 // CPU scheduler thread, before the first guest instruction (deterministic mode): the
 // pre_first_instruction boundary; parks there for start_frozen.
 void emucap_cemu_entry();
+// Single CPU scheduler: note the saved thread, then publish its register bank and
+// every active saved OSContext before giving the GPU a turn. No host pointers escape.
+void emucap_cemu_note_thread(uint32_t address);
+void emucap_cemu_publish_cpu();

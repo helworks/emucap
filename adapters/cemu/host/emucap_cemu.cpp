@@ -9,10 +9,10 @@
 //
 // Savestates (deterministic mode only) are input logs: a launch with start_frozen and the same
 // inputs at the same frames is bit-identical, so a state is the frame it was taken at plus every
-// input change and memory write the producer applied since the controlled start, and a digest of
-// guest memory. load_state restarts Cemu with the Control connection (restart_for_load): the new
+// input change and memory write the producer applied since the controlled start, and digests of
+// guest memory and saved PPC contexts/cycles. load_state restarts Cemu with the Control connection (restart_for_load): the new
 // process boots from scratch in a fresh profile, re-applies the log at the logged frames, checks
-// the digest at the saved frame and parks there.
+// both digests at the saved frame and parks there. General device/event determinism remains open.
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -20,13 +20,16 @@
 #include "emucap_cemu.h"
 #include "emucap_cemu_det.h"
 #include "emucap_cemu_replay.h"
+#include "emucap_cemu_cpu.h"
 
 #include "emucap_producer.h"
 
 #include "Cafe/HW/MMU/MMU.h"
 #include "Cafe/HW/Espresso/PPCState.h"
+#include "Cafe/OS/libs/coreinit/coreinit_Thread.h"
 
 #include <atomic>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -65,6 +68,11 @@ const Button kButtons[] = {
 std::mutex g_frame_mutex;
 FrameImage g_frame;
 
+std::mutex g_cpu_mutex;
+emucap_cemu_cpu::Registers g_cpu_registers;
+// Written/read only by the single deterministic CPU scheduler.
+uint32_t g_last_thread = 0;
+
 std::unique_ptr<emucap_producer::Producer> g_producer;
 
 // ---- input log ------------------------------------------------------------------------------
@@ -82,9 +90,15 @@ uint64_t g_frames = 0;
 bool g_replaying = false;
 uint64_t g_replay_frame = 0;
 uint64_t g_replay_digest = 0;
+uint64_t g_replay_cpu_digest = 0;
 size_t g_replay_next = 0;
 
 uint64_t current_frame() { return g_frames; }
+
+uint64_t cpu_digest() {
+	const std::lock_guard<std::mutex> lock(g_cpu_mutex);
+	return emucap_cemu_cpu::digest(g_cpu_registers);
+}
 
 bool write_guest(uint32_t address, const uint8_t* data, size_t size) {
 	if (size == 0 || (uint64_t)address + size > (1ull << 32)) return false;
@@ -174,12 +188,16 @@ public:
 		CpuState s;
 		s.cpu_id = "ppc";
 		s.aliases = {"main", "cpu"};
+		{
+			const std::lock_guard<std::mutex> lock(g_cpu_mutex);
+			s.registers = g_cpu_registers;
+		}
 		out.push_back(std::move(s));
 	}
 	bool supports_state() const override { return emucap_det_enabled(); }
 	bool save_state(std::vector<uint8_t>& out, std::string& error) override {
 		if (!emucap_det_enabled()) { error = "Cemu savestates need the deterministic mode"; return false; }
-		out = encode_log(current_frame(), guest_digest(), g_log);
+		out = encode_log(current_frame(), guest_digest(), g_log, cpu_digest());
 		return true;
 	}
 	bool load_state(const std::vector<uint8_t>&, std::string& error) override {
@@ -230,12 +248,14 @@ public:
 		Json notes = Json::object();
 		notes.set("frames", Json("step counts TV buffer swaps on the GPU thread"));
 		if (emucap_det_enabled())
-			notes.set("frozen", Json("emulator-wide: the GPU runs in lockstep with the single CPU scheduler thread, so parking the GPU thread at the swap stops the whole machine"));
+			notes.set("frozen", Json("the GPU parks at the swap while the single CPU scheduler waits for its turn to end; IOSU requests settle before scheduler GPU turns; independent device callbacks are not fully covered"));
 		else
 			notes.set("frozen", Json("best effort: the GPU thread parks at the swap and PPC threads block on GX2 shortly after; Cemu has no emulator-wide pause"));
 		if (emucap_det_enabled()) {
 			notes.set("determinism", Json("single-core interpreter, guest time from executed instructions, GPU and IOSU in lockstep with the CPU, fixed RTC and account seed"));
-			notes.set("savestates", Json("input logs: load_state restarts Cemu and replays the boot with the logged inputs to the saved frame (as long as the save took), then checks a guest memory digest"));
+			notes.set("savestates", Json("v2 input logs: load_state restarts Cemu, replays inputs and memory writes to the saved frame, then requires full accessible MEM1/MEM2 and canonical PPC context/cycle digests to match; v1 payloads are rejected"));
+			notes.set("cpu", Json("saved Cafe usermode PPC contexts sorted by guest thread address; the default bank is the last yielded thread, or the lowest address at entry; paired FP registers are raw bits; no host pointers or JIT scratch"));
+			notes.set("determinism_limits", Json("IOSU kernel/legacy services publish in logical FIFO order; unowned or delayed external replies and unsupported waits fail explicitly. Profile is offline: network/NFC insertion rejected, host sensors neutral, WPAD/microphone unavailable. Fixed media required; broader hardware/title repeatability remains unproven beyond fixture-specific evidence"));
 		} else {
 			notes.set("savestates", Json("only in the deterministic mode"));
 		}
@@ -276,6 +296,13 @@ void replay_reached(uint64_t frame) {
 		std::fflush(stderr);
 		_exit(70);
 	}
+	const uint64_t ppc = cpu_digest();
+	if (ppc != g_replay_cpu_digest) {
+		std::fprintf(stderr, "[emucap] restart replay diverged: PPC context/cycle digest %016llx at frame %llu, the savestate has %016llx\n",
+			(unsigned long long)ppc, (unsigned long long)frame, (unsigned long long)g_replay_cpu_digest);
+		std::fflush(stderr);
+		_exit(70);
+	}
 	uint64_t held = 0;
 	const uint32_t buttons = g_emucap_vpad_hold.load();
 	for (size_t i = 0; i < sizeof(kButtons) / sizeof(kButtons[0]); i++)
@@ -300,7 +327,7 @@ struct AutoStart {
 			std::vector<uint8_t> payload;
 			std::string error;
 			if (!g_producer->handoff_pending() || !emucap_producer::read_file(replay, payload, error)
-				|| !decode_log(payload, g_replay_frame, g_replay_digest, g_log, error)) {
+				|| !decode_log(payload, g_replay_frame, g_replay_digest, g_log, error, &g_replay_cpu_digest)) {
 				std::fprintf(stderr, "[emucap] cannot restart from %s: %s\n", replay, error.c_str());
 				std::fflush(stderr);
 				_exit(70);
@@ -352,8 +379,68 @@ void emucap_cemu_tv_swap(int width, int height, const uint8_t* rgb_bottom_up) {
 
 bool emucap_cemu_active() { return g_producer != nullptr; }
 
+void emucap_cemu_note_thread(uint32_t address) { g_last_thread = address; }
+
+void emucap_cemu_publish_cpu() {
+	if (!g_producer || !emucap_det_enabled()) return;
+	// __OSCheckSystemEvents runs on the idle fiber, where the interpreter TLS
+	// pointer is null. __OSStoreThread has already saved the actual PPC registers.
+	// Other CPU-side GPU waits can occur inside HLE; overlay that live bank below.
+	const bool locked = __OSHasSchedulerLock();
+	if (!locked) __OSLockScheduler();
+	std::vector<uint32_t> threads(activeThread, activeThread + activeThreadCount);
+	std::sort(threads.begin(), threads.end());
+	emucap_cemu_cpu::Registers regs;
+	auto* live = PPCInterpreter_getCurrentInstance();
+	auto* live_thread = coreinit::OSGetCurrentThread();
+	uint32_t primary = live_thread ? memory_getVirtualOffsetFromPointer(live_thread) : g_last_thread;
+	if (!std::binary_search(threads.begin(), threads.end(), primary))
+		primary = threads.empty() ? 0 : threads.front();
+	regs.emplace_back("cpu.thread", primary);
+	regs.emplace_back("cpu.thread_count", threads.size());
+	regs.emplace_back("cpu.cycles", emucap_det_cycles());
+	regs.emplace_back("cpu.instructions", g_emucap_det_instructions);
+	regs.emplace_back("cpu.dec_cycle_start", ppcMainThreadDECCycleStart);
+	regs.emplace_back("cpu.dec_cycle_value", ppcMainThreadDECCycleValue);
+	regs.emplace_back("cpu.time_base", emucap_det_cycles() / 20);
+	for (const uint32_t address : threads) {
+		const auto* thread = reinterpret_cast<const OSThread_t*>(memory_getPointerFromVirtualOffset(address));
+		auto bank = emucap_cemu_cpu::decode_context(thread->context);
+		if (live && thread == live_thread) {
+			// Snapshot the running fiber too: its saved context predates this HLE.
+			OSContext_t context = thread->context;
+			context.srr0 = live->instructionPointer;
+			context.cr = 0;
+			for (unsigned i = 0; i < 32; ++i) {
+				context.gpr[i] = emucap_cemu_cpu::swap32(live->gpr[i]);
+				context.cr |= uint32_t(live->cr[i] != 0) << (31 - i);
+				context.fp_ps0[i] = live->fpr[i].fp0int;
+				context.fp_ps1[i] = live->fpr[i].fp1int;
+			}
+			context.lr = emucap_cemu_cpu::swap32(live->spr.LR);
+			context.ctr = live->spr.CTR;
+			context.xer = PPCInterpreter_getXER(live);
+			context.upir = live->spr.UPIR;
+			context.fpscr.fpscr = live->fpscr;
+			for (unsigned i = 0; i < 8; ++i) context.gqr[i] = live->spr.UGQR[i];
+			bank = emucap_cemu_cpu::decode_context(context);
+		}
+		const std::string prefix = "cpu.thread." + std::to_string(address) + ".";
+		for (const auto& r : bank) {
+			regs.emplace_back(prefix + r.first, r.second);
+			if (address == primary) regs.emplace_back("cpu." + r.first, r.second);
+		}
+	}
+	if (!locked) __OSUnlockScheduler();
+	const std::lock_guard<std::mutex> lock(g_cpu_mutex);
+	g_cpu_registers = std::move(regs);
+}
+
 void emucap_cemu_entry() {
 	if (!g_producer) return;
+	emucap_det_ios_register_cpu();
+	emucap_det_ios_settle();
+	emucap_cemu_publish_cpu();
 	if (g_replaying) {
 		replay_reached(0);
 		return;
