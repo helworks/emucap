@@ -15,9 +15,15 @@ namespace emucap_rpcs3::native_root {
 bool capture(uint64_t generation,const std::function<bool()>& frozen,
              const observe::Partial& captured,Status& output,std::string& error) {
   output={};
+  if(!generation||!captured.capture_complete||!captured.capture_serial||
+     captured.capture_generation!=generation) {
+    error="Native Root capture provenance is incomplete or belongs to another generation";
+    return false;
+  }
   observation_guard::Guard<&::rsx::get_current_renderer> guard(generation,frozen);
   if(!guard.check(error))return false;
-  Status result;result.generation=generation;result.attempted=true;
+  Status result;result.generation=captured.capture_generation;
+  result.capture_serial=captured.capture_serial;result.attempted=true;
   std::vector<admission_observer::Proof> proofs;
   std::map<std::string,uint64_t> typed;
   auto measured=[&](const auto& statuses) {
@@ -26,7 +32,7 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
       // current inventory capture, never a reconstructed aggregate hash/count.
       if(status.status!="captured"||!status.words)continue;
       if(!typed.emplace(status.family,status.words).second)return false;
-      proofs.push_back({status.family,generation,status.words,true});
+      proofs.push_back({status.family,captured.capture_generation,status.words,true});
     }
     return true;
   };
@@ -37,7 +43,7 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   result.raw_count=captured.fxo_types.size();
   for(const auto& name:captured.fxo_types) {
     const auto rule=fxo_admission::classify(name);
-    Family row;row.name=name;row.generation=generation;
+    Family row;row.name=name;row.generation=captured.capture_generation;
     const auto found=typed.find(name);
     if(found!=typed.end()){row.typed_capture=true;row.words=found->second;}
     switch(rule.kind) {
@@ -88,6 +94,8 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
   using emucap_producer::Json;
   Json root=Json::object();root.set("schema",Json(1));
   root.set("generation",Json(static_cast<unsigned long long>(status.generation)));
+  root.set("capture_serial",Json(static_cast<unsigned long long>(status.capture_serial)));
+  root.set("provenance_is_metadata_only",Json(true));
   root.set("tick",Json(static_cast<unsigned long long>(tick)));
   root.set("actor",Json(static_cast<unsigned long long>(actor)));
   root.set("sequence",Json(static_cast<unsigned long long>(sequence)));
@@ -96,6 +104,7 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
   root.set("typed_count",Json(static_cast<unsigned long long>(status.typed_count)));
   root.set("raw_metadata_only",Json(true));root.set("canonical_admission_census",Json(false));
   root.set("missing_contracts",Json::strings(status.missing_contracts));
+  root.set("verified_provenance_negatives",Json::strings(status.verified_provenance_negatives));
   root.set("admission_error",Json(status.admission_error));
   Json families=Json::array();
   for(const auto& family:status.families) {
@@ -110,5 +119,27 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
   if(ec){error="cannot create Native Root diagnostic directory: "+ec.message();return false;}
   const auto text=root.dump()+"\n";
   return emucap_producer::write_file_atomic(path,std::vector<uint8_t>(text.begin(),text.end()),error);
+}
+bool test_provenance_rejections(uint64_t generation,const std::function<bool()>& frozen,
+    const observe::Partial& current,std::vector<std::string>& verified,std::string& error) {
+  verified.clear();
+  for(unsigned test=0;test<3;++test) {
+    observe::Partial probe;
+    probe.capture_generation=current.capture_generation;
+    probe.capture_serial=current.capture_serial;probe.capture_complete=true;
+    probe.fxo_types=current.fxo_types;
+    probe.own_fields_status=current.own_fields_status;probe.service_status=current.service_status;
+    if(test==0)probe.capture_generation=generation==1?2:generation-1;
+    if(test==1)probe.capture_serial=0;
+    if(test==2)probe.capture_complete=false;
+    Status rejected;rejected.admitted=true;rejected.families.push_back({});
+    std::string why;
+    if(capture(generation,frozen,probe,rejected,why)||rejected.admitted||!rejected.families.empty()||
+       why.find("capture provenance")==std::string::npos) {
+      error="Native Root provenance negative did not reject atomically";return false;
+    }
+    verified.push_back(test==0?"stale_generation":test==1?"zero_serial":"incomplete_capture");
+  }
+  error.clear();return true;
 }
 }

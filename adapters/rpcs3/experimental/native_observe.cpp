@@ -59,6 +59,7 @@
 #include <iterator>
 #include <fstream>
 #include <cstdio>
+#include <atomic>
 
 namespace emucap_rpcs3::observe {
 namespace {
@@ -120,6 +121,10 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
   const auto frozen=[&]{return guard.check(error);};
   if (!frozen()) return false;
   Partial result;
+  static std::atomic<uint64_t> capture_serial{0};
+  result.capture_generation=generation;
+  result.capture_serial=++capture_serial;
+  if(!result.capture_serial){error="native observation serial overflow";return false;}
   // Diagnostic inventory only: no unknown FXO object is dereferenced, serialized
   // or treated as covered. Every emitted name comes from static native typeinfo.
   if (g_fxo->is_init()) {
@@ -504,13 +509,21 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
     result.device_error += error;
   }
   if (!frozen()) { error = "native observation invalidated by cancellation/resume"; return false; }
+  result.capture_complete=true;
   native_root::Status root_status;
   if (!native_root::capture(generation,frozen,result,root_status,error)) return false;
+  if(const char* test=std::getenv("EMUCAP_RPCS3_ROOT_PROVENANCE_TEST");
+     test&&std::strcmp(test,"stale-generation-v1")==0) {
+    if(!native_root::test_provenance_rejections(generation,frozen,result,
+        root_status.verified_provenance_negatives,error))return false;
+  }
   if (const char* directory=std::getenv("EMUCAP_RPCS3_NATIVE_WORDS_DIR");directory&&*directory) {
     const auto position=native_scheduler::checkpoint();
-    const auto path=std::string(directory)+"/root/generation-"+std::to_string(generation)+".json";
+    const auto path=std::string(directory)+"/root/generation-"+std::to_string(generation)+
+      "-capture-"+std::to_string(result.capture_serial)+".json";
     if(!native_root::write_trace(root_status,position.tick,position.actor,position.sequence,path,error))return false;
   }
+  if(!frozen()){error="native observation invalidated during Root diagnostic publication";return false;}
   output = std::move(result);
   error.clear();
   return true;

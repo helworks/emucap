@@ -13,10 +13,11 @@ struct Family {
   bool typed_capture=false;
 };
 struct Status {
-  uint64_t generation=0, raw_count=0, typed_count=0;
+  uint64_t generation=0, capture_serial=0, raw_count=0, typed_count=0;
   bool attempted=false, admitted=false;
   std::vector<Family> families;
   std::vector<std::string> missing_contracts;
+  std::vector<std::string> verified_provenance_negatives;
   std::string admission_error;
 };
 // Observes the existing same-generation projection results, not Native objects.
@@ -27,4 +28,8 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
              const observe::Partial&,Status&,std::string& error);
 bool write_trace(const Status&,uint64_t tick,uint64_t actor,uint64_t sequence,
                  const std::string& path,std::string& error);
+// Explicit private Native diagnostic: exercise the real consumer under a valid
+// held boundary with stale/incomplete origin metadata. No Guest mutation.
+bool test_provenance_rejections(uint64_t,const std::function<bool()>&,
+    const observe::Partial&,std::vector<std::string>& verified,std::string& error);
 }
