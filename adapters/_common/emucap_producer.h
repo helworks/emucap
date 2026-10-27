@@ -228,7 +228,8 @@ public:
 	bool start();
 	void stop();
 
-	// Emulator thread: once before the first emulated frame.
+	// Frame-paced emulator thread: before its first frame, or after restart
+	// replay validation. Parks here until the backend acknowledges its halt.
 	void entry();
 	// Emulator thread: after every emulated frame.
 	void boundary();
@@ -244,8 +245,14 @@ public:
 	// Read EMUCAP_PRODUCER_HANDOFF without starting the transport (hosts call this before boot to
 	// learn the frame to replay to). start() calls it too.
 	void read_handoff();
+	// Restart replay reached and validated its actual checkpoint. This does not
+	// pause the backend: handoff success additionally waits for frozen + halt ack.
+	// Self-paced backends call this after replay validation instead of entry().
+	// A restored frame zero is not implicitly a pre-first-instruction boundary.
+	bool notify_restore_validated();
 	// Restart replay has already applied the backend's input at the restored boundary. Keep
-	// the observable input override consistent before entry() completes the pending load.
+	// the observable input override consistent before entry() or
+	// notify_restore_validated() can complete the pending load.
 	void restore_input_override(uint64_t mask) {
 		held_mask_ = mask;
 		override_engaged_ = mask != 0;
@@ -336,6 +343,8 @@ private:
 	// Connection handoff across a restart_for_load exec().
 	std::atomic<int> conn_fd_{-1};
 	bool handoff_read_ = false;
+	std::atomic<bool> restoring_{false};
+	std::atomic<bool> restore_validated_{false};
 	int handoff_fd_ = -1;
 	uint64_t handoff_id_ = 0;
 	uint64_t handoff_frame_ = 0;

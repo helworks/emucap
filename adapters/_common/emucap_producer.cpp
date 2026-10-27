@@ -547,6 +547,8 @@ bool Producer::start() {
 	std::lock_guard<std::mutex> lifecycle_lock(stop_mutex_);
 	if (started_) return true;
 	read_handoff();
+	restoring_ = handoff_fd_ >= 0;
+	restore_validated_ = false;
 	start_frozen_ = (env("EMUCAP_START_FROZEN") == "1" && backend_.controlled_start()) || handoff_fd_ >= 0;
 	frozen_ = false;
 	if (handoff_fd_ >= 0) {
@@ -591,7 +593,7 @@ void Producer::prepare_self_paced() {
 			if (start_frozen_) {
 				backend_.halt();
 				halted_ = true;
-				at_entry_ = backend_.controlled_start();
+				at_entry_ = backend_.controlled_start() && !restoring_.load();
 			}
 			if (!quit_) {
 				backend_.cpu_state(cpu_targets_);
@@ -867,7 +869,7 @@ static bool send_all(socket_t fd, const char* data, size_t size) {
 }
 
 // A process started by restart_for_load: keep the pending load_state alive while the host replays
-// to the saved frame, answer it once entry() parks there, then serve the adopted connection.
+// to its saved checkpoint. Complete only after explicit validation and a confirmed halt.
 void Producer::serve_handoff() {
 	socket_t fd = (socket_t)handoff_fd_;
 	handoff_fd_ = -1;
@@ -875,9 +877,20 @@ void Producer::serve_handoff() {
 	connected_ = true;
 	auto line = [](std::string text) { text.push_back('\n'); return text; };
 	bool alive = true;
-	while (!quit_ && !at_entry_.load()) {
+	std::string startup_failure;
+	{
+		std::lock_guard<std::mutex> lock(startup_mutex_);
+		startup_failure = startup_error_;
+	}
+	if (!startup_failure.empty()) {
+		const std::string reply = line(err(handoff_id_, "emulator_error", startup_failure));
+		send_all(fd, reply.data(), reply.size());
+		alive = false;
+	}
+	auto restored = [this] { return restore_validated_.load() && frozen_.load() && halted_.load(); };
+	while (alive && !quit_ && !restored()) {
 		std::this_thread::sleep_for(std::chrono::seconds(1));
-		if (at_entry_.load()) break;
+		if (restored()) break;
 		Json w = Json::object();
 		w.set("status", Json("working"));
 		std::string working = line(ok(handoff_id_, w));
@@ -1077,10 +1090,18 @@ std::string Producer::handle_line_now(const std::string& line) {
 	return ok(id, [] { Json w = Json::object(); w.set("status", Json("deferred")); return w; }());
 }
 
-// After restart_for_load, entry() parks at the restored frame (a frame boundary unless it is 0).
+bool Producer::notify_restore_validated() {
+	if (!started_ || !restoring_.load() || quit_ || restore_validated_.load()) return false;
+	at_entry_ = false;
+	bool expected = false;
+	return restore_validated_.compare_exchange_strong(expected, true);
+}
+
+// Frame-paced restart hosts validate replay before calling entry() and park here.
 void Producer::entry() {
 	if (!started_) return;
 	at_entry_ = true;
+	if (restoring_.load()) restore_validated_ = true;
 	park();
 	at_entry_ = false;
 }

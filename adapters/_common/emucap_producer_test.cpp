@@ -12,6 +12,10 @@
 #include <string>
 #include <stdexcept>
 #include <vector>
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using emucap_producer::Backend;
 using emucap_producer::CpuState;
@@ -136,7 +140,7 @@ void boundary_step_ends_only_at_its_last_frame() {
 // loaded and acknowledged its halt, or if shutdown leaves a thread behind.
 class StartupBackend : public FakeBackend {
 public:
-	StartupBackend() : FakeBackend(true) {}
+	explicit StartupBackend(bool self_paced = true) : FakeBackend(self_paced) {}
 	bool wait_until_ready(std::string& error) override {
 		std::unique_lock<std::mutex> lock(mutex);
 		waiting_for_boot = true;
@@ -332,9 +336,112 @@ void restored_input_override_survives_lifecycle_changes() {
 	check(input.get("engaged").as_bool() && u64(input.get("pressed_mask")) == 1, "restored held input remains observable");
 }
 
+#ifndef _WIN32
+Json receive_reply(int fd) {
+	std::string text;
+	for (;;) {
+		char byte = 0;
+		if (::recv(fd, &byte, 1, 0) != 1) {
+			std::fprintf(stderr, "handoff socket closed before its terminal reply\n");
+			std::exit(2);
+		}
+		if (byte == '\n') return parse(text);
+		text += byte;
+	}
+}
+
+Json receive_completed(int fd) {
+	for (;;) {
+		auto reply = receive_reply(fd);
+		if (reply.get("result").get("status").as_string() != "working") return reply;
+	}
+}
+
+void configure_handoff(int fd) {
+	const std::string value = std::to_string(fd) + ",99,0,2,5,fixture-sha,/fixture.state";
+	setenv("EMUCAP_PRODUCER_HANDOFF", value.c_str(), 1);
+}
+
+void self_paced_handoff_waits_for_explicit_restore_validation() {
+	ManagedEnvironment environment;
+	int pair[2];
+	check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "handoff socketpair created");
+	configure_handoff(pair[1]);
+	StartupBackend backend;
+	Producer producer(backend);
+	check(producer.start(), "restart producer starts");
+	backend.await_boot_waiter();
+	backend.complete_boot(true);
+	backend.await_halt();
+	backend.acknowledge_halt();
+	await_startup(producer);
+	// A restored frame zero can be thousands of guest instructions after entry.
+	const auto status = parse(producer.handle_line_now(R"({"id":15,"method":"status"})"));
+	check(status.get("result").get("boundary").as_string() == "frame_boundary",
+		"a self-paced restart must not claim pre-first-instruction from frame zero");
+	const auto first = receive_reply(pair[0]);
+	const bool pending = first.get("result").get("status").as_string() == "working";
+	check(pending,
+		"boot and halt alone cannot complete a restore");
+	check(producer.notify_restore_validated(), "validated checkpoint can release the handoff");
+	const auto restored = pending ? receive_completed(pair[0]) : first;
+	check(restored.get("ok").as_bool() && u64(restored.get("result").get("frame")) == 0,
+		"validated arbitrary checkpoint restores frame zero");
+	shutdown(pair[0], SHUT_RDWR);
+	close(pair[0]);
+	producer.stop();
+}
+
+void frame_paced_handoff_waits_for_halt_ack_after_validated_entry() {
+	ManagedEnvironment environment;
+	int pair[2];
+	check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "frame handoff socketpair created");
+	configure_handoff(pair[1]);
+	StartupBackend backend(false);
+	Producer producer(backend);
+	check(producer.start(), "frame-paced restart starts");
+	std::thread emulator([&] { producer.entry(); });
+	backend.await_halt();
+	const auto first = receive_reply(pair[0]);
+	const bool pending = first.get("result").get("status").as_string() == "working";
+	check(pending,
+		"validated replay entry still waits for actual halt acknowledgement");
+	backend.acknowledge_halt();
+	check((pending ? receive_completed(pair[0]) : first).get("ok").as_bool(), "acknowledged frame-paced restore completes");
+	shutdown(pair[0], SHUT_RDWR);
+	close(pair[0]);
+	producer.stop();
+	emulator.join();
+}
+
+void failed_startup_cannot_complete_a_validated_restore() {
+	ManagedEnvironment environment;
+	int pair[2];
+	check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "failed restore socketpair created");
+	configure_handoff(pair[1]);
+	StartupBackend backend;
+	Producer producer(backend);
+	producer.start();
+	backend.await_boot_waiter();
+	check(producer.notify_restore_validated(), "validation can arrive before the service confirms its halt");
+	backend.complete_boot(false);
+	const auto reply = receive_completed(pair[0]);
+	check(!reply.get("ok").as_bool() && reply.get("error").get("kind").as_string() == "emulator_error",
+		"startup failure is a terminal restore error, never successful readiness");
+	shutdown(pair[0], SHUT_RDWR);
+	close(pair[0]);
+	producer.stop();
+}
+#endif
+
 }  // namespace
 
 int main() {
+#ifndef _WIN32
+	self_paced_handoff_waits_for_explicit_restore_validation();
+	frame_paced_handoff_waits_for_halt_ack_after_validated_entry();
+	failed_startup_cannot_complete_a_validated_restore();
+#endif
 	self_paced_start_publishes_frozen_only_after_halt_acknowledgement();
 	self_paced_boot_failure_is_an_error_not_a_frozen_stop();
 	self_paced_halt_failure_is_an_error_not_readiness();
