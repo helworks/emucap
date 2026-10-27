@@ -1,0 +1,445 @@
+// Read-only observations at a caller-owned CPU/timer/VBlank/RSX frozen boundary.
+// Unsupported kernel/device coverage is explicit; no upstream serializer is used.
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "stdafx.h"
+#include "native_observe.h"
+#include "native_scheduler.h"
+#include "native_resources.h"
+#include "native_lv2.h"
+#include "native_vm.h"
+#include "native_ppu.h"
+#include "native_prx.h"
+#include "native_ipc.h"
+#include "native_audio.h"
+#include "native_timers.h"
+#include "emucap_rpcs3_vm_globals.h"
+#include "emucap_rpcs3_sysutil.h"
+#include "emucap_rpcs3_npdrm_keys.h"
+#include "emucap_rpcs3_pagefault.h"
+#include "emucap_rpcs3_bgm_state.h"
+#include "emucap_rpcs3_spu_group_state.h"
+#include "Emu/Cell/lv2/sys_mmapper.h"
+#include "Crypto/unedat.h"
+#include "Emu/Cell/lv2/sys_memory.h"
+#include "emucap_rpcs3_foreign_idm.h"
+#include "emucap_producer.h"
+#include "Emu/emucap/emucap_rpcs3_cpu.h"
+#include "Emu/emucap/emucap_rpcs3_memory.h"
+#include "Emu/emucap/emucap_rpcs3_kernel.h"
+#include "Emu/emucap/emucap_rpcs3_rsx.h"
+#include "emucap_rpcs3_device.h"
+#include "Emu/IdManager.h"
+#include "Emu/Memory/vm.h"
+#include "Emu/Cell/PPUThread.h"
+#include "Emu/Cell/SPUThread.h"
+#include "Emu/Cell/lv2/sys_mutex.h"
+#include "Emu/Cell/lv2/sys_cond.h"
+#include "Emu/Cell/lv2/sys_event_flag.h"
+#include "Emu/Cell/lv2/sys_rwlock.h"
+#include "Emu/Cell/lv2/sys_lwmutex.h"
+#include "Emu/Cell/lv2/sys_lwcond.h"
+#include "Emu/Cell/lv2/sys_semaphore.h"
+#include "Emu/Cell/lv2/sys_event.h"
+#include "Emu/Cell/lv2/sys_timer.h"
+#include "Emu/RSX/rsx_methods.h"
+#include "Emu/RSX/RSXThread.h"
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <iterator>
+#include <fstream>
+#include <cstdio>
+
+namespace emucap_rpcs3::observe {
+namespace {
+struct Hash {
+  uint64_t value = 14695981039346656037ull;
+  void byte(uint8_t b) { value ^= b; value *= 1099511628211ull; }
+  void word(uint64_t n) { for (unsigned i = 0; i < 8; ++i) byte(static_cast<uint8_t>(n >> (i * 8))); }
+  void text(const std::string& s) { word(s.size()); for (auto c : s) byte(static_cast<uint8_t>(c)); }
+};
+}
+bool enabled() {
+  const char* text = std::getenv("EMUCAP_RPCS3_NATIVE_OBSERVE");
+  return native_scheduler::enabled() && text && std::strcmp(text, "1") == 0;
+}
+bool write_trace(const Partial& state, uint64_t tick, uint64_t actor, uint64_t sequence,
+                 const std::string& path, std::string& error) {
+  using emucap_producer::Json;
+  Json metadata = Json::object();
+  metadata.set("tick", Json(static_cast<unsigned long long>(tick)));
+  metadata.set("actor", Json(static_cast<unsigned long long>(actor)));
+  metadata.set("sequence", Json(static_cast<unsigned long long>(sequence)));
+  metadata.set("error", Json(state.coverage_error));
+  metadata.set("fxo_types", Json::strings(state.fxo_types));
+  metadata.set("id_map_types", Json::strings(state.id_map_types));
+  std::string header = metadata.dump();
+  header.pop_back();
+  const std::string temporary = path + ".tmp";
+  std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+  if (!stream) { error = "cannot open native semantic trace"; return false; }
+  stream << header << ",\"words\":[";
+  bool first = true;
+  for (const auto& word : state.semantic_trace) {
+    Json row = Json::object(); row.set("key", Json(word.first));
+    row.set("value", Json(static_cast<unsigned long long>(word.second)));
+    if (!first) stream << ',';
+    first = false;
+    stream << row.dump();
+  }
+  stream << "]}";
+  stream.close();
+  if (!stream || std::rename(temporary.c_str(), path.c_str()) != 0) {
+    error = "cannot publish complete native semantic trace"; return false;
+  }
+  error.clear(); return true;
+}
+bool capture_ram_cpu_inventory(const std::function<bool()>& frozen, uint64_t generation, Partial& output, std::string& error) {
+  if (!frozen || !frozen()) { error = "native observation requires a valid frozen generation and RSX hold"; return false; }
+  Partial result;
+  // Diagnostic inventory only: no unknown FXO object is dereferenced, serialized
+  // or treated as covered. Every emitted name comes from static native typeinfo.
+  if (g_fxo->is_init()) {
+    for (const auto& entry : *g_fxo) {
+      const std::string name(entry.first.name);
+      result.fxo_types.push_back(name);
+      if (name.find("id_manager::id_map<") != std::string::npos) result.id_map_types.push_back(name);
+    }
+    std::sort(result.fxo_types.begin(), result.fxo_types.end());
+    std::sort(result.id_map_types.begin(), result.id_map_types.end());
+  }
+  Hash ram;
+  ram.text("rpcs3-full-allocated-vm-v1");
+  auto flags = [](uint64_t address) { return vm::get_addr_flags(static_cast<u32>(address)); };
+  auto read = [&](uint64_t address, uint8_t* bytes, size_t size) {
+    if (!frozen()) return false;
+    std::memcpy(bytes, vm::g_sudo_addr + address, size);
+    return true;
+  };
+  auto page = [&](uint64_t address, uint8_t bits, const uint8_t* bytes, size_t size) {
+    ram.word(address); ram.byte(bits); ram.word(size);
+    for (size_t i = 0; i < size; ++i) ram.byte(bytes[i]);
+    ++result.allocated_pages;
+    return true;
+  };
+  if (!emucap_rpcs3_memory::scan_allocated_ram(emucap_rpcs3_memory::kGuestPages, flags, read, page, error)) return false;
+  ram.word(result.allocated_pages);
+  result.ram = ram.value;
+
+  // One read lock pins every collected native object/reference for this boundary.
+  reader_lock lifetimes(id_manager::g_mutex);
+  std::vector<cpu::State> cpus;
+  kernel::References refs;
+  bool refs_ok = true;
+  if (g_fxo->is_init<id_manager::id_map<named_thread<ppu_thread>>>()) {
+    idm::select<named_thread<ppu_thread>>([&](u32 id, ppu_thread& ppu) {
+      cpus.push_back(cpu::capture_ppu(id, ppu));
+      refs_ok &= refs.add_ppu(ppu, error);
+    }, idm::unlocked);
+  }
+  if (g_fxo->is_init<id_manager::id_map<named_thread<spu_thread>>>()) {
+    idm::select<named_thread<spu_thread>>([&](u32 id, spu_thread& spu) {
+      cpus.push_back(cpu::capture_spu(id, spu));
+    }, idm::unlocked);
+  }
+  if (!refs_ok || !cpu::canonicalize(cpus)) { error = "invalid canonical CPU/reference inventory"; return false; }
+  Hash architectural;
+  architectural.text("rpcs3-all-architectural-cpus-v1"); architectural.word(cpus.size());
+  for (const auto& state : cpus) {
+    architectural.word(static_cast<uint64_t>(state.kind)); architectural.word(state.native_id);
+    architectural.text(state.cpu_id); architectural.word(state.registers.size());
+    for (const auto& word : state.registers) { architectural.text(word.first); architectural.word(word.second); }
+  }
+  result.cpu = architectural.value;
+  result.cpu_count = cpus.size();
+
+  // Inventory the entire shared LV2 ID map, not just the four supported kinds.
+  // Other native ID-map families/devices are outside this diagnostic's coverage.
+  if (g_fxo->is_init<id_manager::id_map<lv2_obj>>()) {
+    std::vector<uint32_t> present, known;
+    std::vector<kernel::State> states;
+    idm::select<lv2_obj>([&](u32 id, lv2_obj&) { present.push_back(id); }, idm::unlocked);
+    idm::select<lv2_obj, lv2_event_queue>([&](u32, lv2_event_queue& queue) { refs_ok &= refs.add_event_queue(queue, error); }, idm::unlocked);
+    idm::select<lv2_obj, lv2_lwmutex>([&](u32 id, lv2_lwmutex& mutex) { refs_ok &= refs.add_lwmutex(id, mutex, error); }, idm::unlocked);
+    idm::select<lv2_obj, lv2_mutex>([&](u32 id, lv2_mutex& mutex) { refs_ok &= refs.add_mutex(id, mutex, error); }, idm::unlocked);
+    auto keep = [&](u32 id, bool ok, kernel::State& state) {
+      if (ok) { states.push_back(std::move(state)); known.push_back(id); }
+      else if (result.coverage_error.empty()) result.coverage_error = error;
+    };
+    idm::select<lv2_obj, lv2_mutex>([&](u32 id, lv2_mutex& object) {
+      kernel::State state; keep(id, kernel::capture_mutex(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_sema>([&](u32 id, lv2_sema& object) {
+      kernel::State state; keep(id, kernel::capture_semaphore(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_event_queue>([&](u32 id, lv2_event_queue& object) {
+      kernel::State state; keep(id, kernel::capture_event_queue(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_timer>([&](u32 id, lv2_timer& object) {
+      kernel::State state; keep(id, kernel::capture_timer(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_lwmutex>([&](u32 id, lv2_lwmutex& object) {
+      kernel::State state; keep(id, kernel::capture_lwmutex(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_lwcond>([&](u32 id, lv2_lwcond& object) {
+      kernel::State state; keep(id, kernel::capture_lwcond(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_event_port>([&](u32 id, lv2_event_port& object) {
+      kernel::State state; keep(id, kernel::capture_event_port(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_event_flag>([&](u32 id, lv2_event_flag& object) {
+      kernel::State state; keep(id, kernel::capture_event_flag(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_rwlock>([&](u32 id, lv2_rwlock& object) {
+      kernel::State state; keep(id, kernel::capture_rwlock(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    idm::select<lv2_obj, lv2_cond>([&](u32 id, lv2_cond& object) {
+      kernel::State state; keep(id, kernel::capture_cond(id, object, refs, state, error), state);
+    }, idm::unlocked);
+    if (!refs_ok || !kernel::canonicalize(states, error)) { error = "invalid native kernel subset inventory"; return false; }
+    result.known_kernel_objects = states.size();
+    Hash kernel_words;
+    auto trace = [&](const std::string& prefix, const auto& words) {
+      for (const auto& word : words) result.semantic_trace.emplace_back(prefix + word.first, word.second);
+    };
+    kernel_words.text("rpcs3-kernel-subset-and-core-v1"); kernel_words.word(states.size());
+    for (const auto& state : states) {
+      kernel_words.word(static_cast<uint64_t>(state.kind)); kernel_words.word(state.guest_id);
+      kernel_words.word(state.words.size());
+      for (const auto& word : state.words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+      trace("lv2." + std::to_string(static_cast<uint64_t>(state.kind)) + "." + std::to_string(state.guest_id) + ".", state.words);
+    }
+    resources::Shared shared;
+    if (resources::capture_shared(frozen, shared, error)) {
+      kernel_words.word(shared.states.size());
+      for (const auto& state : shared.states) {
+        kernel_words.word(state.native_type); kernel_words.word(state.guest_id); kernel_words.word(state.words.size());
+        for (const auto& word : state.words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+        trace("resource." + std::to_string(state.native_type) + "." + std::to_string(state.guest_id) + ".", state.words);
+        if (state.native_type == 0x08000000) { known.push_back(state.guest_id); ++result.known_kernel_objects; }
+        else ++result.container_count;
+      }
+      result.shared_backing_bytes = shared.backing_bytes; result.shared_backing_count = shared.backing_count;
+    } else {
+      kernel_words.word(0); result.coverage_error = error;
+    }
+    const auto semantic = native_scheduler::semantic_words();
+    native_prx::Captured prx_capture;
+    if (native_prx::capture(frozen, prx_capture, error)) {
+      result.prx_count = prx_capture.modules.size(); kernel_words.word(prx_capture.modules.size());
+      for (const auto& state : prx_capture.modules) {
+        known.push_back(state.guest_id); ++result.known_kernel_objects;
+        kernel_words.word(state.guest_id); kernel_words.word(state.words.size());
+        for (const auto& word : state.words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+        trace("prx." + std::to_string(state.guest_id) + ".", state.words);
+      }
+      kernel_words.word(prx_capture.main.has_value());
+      result.semantic_trace.emplace_back("main_module.present", prx_capture.main.has_value());
+      if (prx_capture.main) {
+        result.main_module_words_count = prx_capture.main->words.size();
+        kernel_words.word(prx_capture.main->words.size());
+        for (const auto& word : prx_capture.main->words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+        trace("main_module.", prx_capture.main->words);
+      }
+      result.linkage_words_count = prx_capture.linkage.words.size();
+      kernel_words.word(prx_capture.linkage.words.size());
+      for (const auto& word : prx_capture.linkage.words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+      trace("linkage.", prx_capture.linkage.words);
+    } else {
+      kernel_words.word(0);
+      if (!result.coverage_error.empty()) result.coverage_error += "; ";
+      result.coverage_error += error;
+    }
+    kernel_words.word(semantic.size());
+    for (const auto& word : semantic) { kernel_words.text(word.first); kernel_words.word(word.second); }
+    trace("core.", semantic);
+    auto append_error = [&](const std::string& text) {
+      if (!result.coverage_error.empty()) result.coverage_error += "; ";
+      result.coverage_error += text;
+    };
+    native_lv2::Words native_words;
+    result.native_lv2_observed = native_lv2::capture(native_words, error);
+    kernel_words.word(result.native_lv2_observed);
+    if (result.native_lv2_observed) {
+      kernel_words.word(native_words.size());
+      for (const auto& word : native_words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+      trace("", native_words);
+    } else append_error(error);
+    native_vm::Words reservation_words;
+    foreign_idm::Words foreign_words;
+    result.foreign_idm_observed = foreign_idm::capture(foreign_words, error);
+    kernel_words.word(result.foreign_idm_observed);
+    if (result.foreign_idm_observed) {
+      result.foreign_idm_words_count = foreign_words.size(); kernel_words.word(foreign_words.size());
+      for (const auto& word : foreign_words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+      trace("", foreign_words);
+    } else append_error(error);
+    native_lv2::Words ipc_words;
+    if (native_ipc::capture(ipc_words, error)) {
+      result.ipc_words_count = ipc_words.size(); kernel_words.word(ipc_words.size());
+      for (const auto& word : ipc_words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+      trace("", ipc_words);
+    } else { kernel_words.word(0); append_error(error); }
+    if (!native_vm::capture_reservations(frozen, reservation_words, error)) return false;
+    result.reservation_words_count = reservation_words.size();
+    kernel_words.word(reservation_words.size());
+    for (const auto& word : reservation_words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+    trace("", reservation_words);
+    std::vector<ppu_state::State> control_states;
+    if (native_ppu::capture(result.native_lv2_observed, control_states, error)) {
+      result.ppu_control_count = control_states.size(); kernel_words.word(control_states.size());
+      for (const auto& state : control_states) {
+        kernel_words.word(state.guest_id); kernel_words.word(state.words.size());
+        for (const auto& word : state.words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+        trace("ppu_control." + std::to_string(state.guest_id) + ".", state.words);
+      }
+    } else { kernel_words.word(0); append_error(error); }
+    // These host-side tables alter future guest dispatch/allocation/callbacks.
+    // They are not inferred from RAM equality or from an empty LV2 inventory.
+    auto project_words = [&](const char* prefix, const auto& words) {
+      kernel_words.text(prefix); kernel_words.word(words.size());
+      for (const auto& word : words) { kernel_words.text(word.first); kernel_words.word(word.second); }
+      trace(prefix, words);
+    };
+    dispatch::Words dispatch_words;
+    if (native_ppu::capture_dispatch(frozen, dispatch_words, error)) {
+      result.dispatch_words_count = dispatch_words.size(); project_words("ppu_dispatch.", dispatch_words);
+    } else append_error(error);
+    std::vector<std::pair<std::string, uint64_t>> names_words;
+    if (native_prx::capture_names(frozen, names_words, error)) {
+      result.prx_names_words_count = names_words.size(); project_words("prx_names.", names_words);
+    } else append_error(error);
+    std::vector<std::pair<uint32_t, const lv2_memory_container*>> container_refs;
+    if (g_fxo->is_init<lv2_memory_container>())
+      container_refs.emplace_back(UINT32_MAX, &g_fxo->get<lv2_memory_container>());
+    if (g_fxo->is_init<id_manager::id_map<lv2_memory_container>>()) {
+      idm::select<lv2_memory_container>([&](u32 id, const lv2_memory_container& container) {
+        container_refs.emplace_back(id, &container);
+      }, idm::unlocked);
+    }
+    std::sort(container_refs.begin(), container_refs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    vm_globals::ResolveContainer resolve_container = [&](const lv2_memory_container* pointer) -> std::optional<uint32_t> {
+      for (const auto& entry : container_refs) if (entry.second == pointer) return entry.first;
+      return std::nullopt;
+    };
+    vm_globals::State vm_state;
+    const vm_globals::FrozenBoundary vm_boundary{generation, true, true};
+    if (vm_globals::capture_memory(vm_boundary, resolve_container, vm_state, error)) {
+      result.vm_globals_words_count += vm_state.words.size(); project_words("vm_globals.memory.", vm_state.words);
+    } else append_error(error);
+    if (vm_globals::capture_vm(vm_boundary, vm_state, error)) {
+      result.vm_globals_words_count += vm_state.words.size(); project_words("vm_globals.vm.", vm_state.words);
+    } else append_error(error);
+    sysutil::State sysutil_state;
+    if (sysutil::capture({generation, true}, sysutil_state, error)) {
+      result.sysutil_words_count = sysutil_state.words.size(); project_words("sysutil.", sysutil_state.words);
+    } else append_error(error);
+    pagefault::State page_faults;
+    std::vector<pagefault::QueueRef> queue_refs;
+    std::vector<pagefault::PortRef> port_refs;
+    std::vector<std::pair<const cpu_thread*, uint32_t>> cpu_refs;
+    if (g_fxo->is_init<id_manager::id_map<lv2_obj>>()) {
+      idm::select<lv2_obj, lv2_event_queue>([&](u32 id, lv2_event_queue& queue) { queue_refs.push_back({&queue, id}); }, idm::unlocked);
+      idm::select<lv2_obj, lv2_event_port>([&](u32 id, lv2_event_port& port) { port_refs.push_back({&port, id}); }, idm::unlocked);
+    }
+    if (g_fxo->is_init<id_manager::id_map<named_thread<ppu_thread>>>())
+      idm::select<named_thread<ppu_thread>>([&](u32 id, const ppu_thread& cpu) { cpu_refs.emplace_back(&cpu, id); }, idm::unlocked);
+    if (g_fxo->is_init<id_manager::id_map<named_thread<spu_thread>>>())
+      idm::select<named_thread<spu_thread>>([&](u32 id, const spu_thread& cpu) { cpu_refs.emplace_back(&cpu, id); }, idm::unlocked);
+    const auto* notifications = g_fxo->is_init<page_fault_notification_entries>() ? &g_fxo->get<page_fault_notification_entries>() : nullptr;
+    const auto* faults = g_fxo->is_init<page_fault_event_entries>() ? &g_fxo->get<page_fault_event_entries>() : nullptr;
+    auto resolve_cpu = [&](const cpu_thread* pointer) -> std::optional<uint32_t> {
+      for (const auto& cpu : cpu_refs) if (cpu.first == pointer) return cpu.second;
+      return std::nullopt;
+    };
+    if (pagefault::capture(notifications, faults, queue_refs, port_refs, {generation, true, true, true}, resolve_cpu, page_faults, error)) {
+      result.pagefault_words_count = page_faults.words.size(); project_words("pagefault.", page_faults.words);
+    } else append_error(error);
+    bgm_state::State bgm;
+    if (bgm_state::capture({generation, true}, bgm, error)) {
+      result.bgm_words_count = bgm.words.size(); project_words("bgm.", bgm.words);
+    } else append_error(error);
+    spu_group_state::Words spu_scalar;
+    if (spu_group_state::capture([&](uint64_t requested) { return requested == generation && frozen(); }, generation, spu_scalar, error)) {
+      result.spu_group_words_count = spu_scalar.size(); project_words("spu_group.", spu_scalar);
+    } else append_error(error);
+    std::vector<std::pair<const lv2_timer*, uint32_t>> timer_refs;
+    idm::select<lv2_obj, lv2_timer>([&](u32 id, lv2_timer& timer) {timer_refs.emplace_back(&timer, id);}, idm::unlocked);
+    native_timers::Words timer_worker;
+    auto resolve_timer = [&](const lv2_timer* pointer) -> std::optional<uint32_t> {
+      for (const auto& timer : timer_refs) if (timer.first == pointer) return timer.second;
+      return std::nullopt;
+    };
+    if (native_timers::capture_worker(frozen, resolve_timer, timer_worker, error)) {
+      result.timer_worker_words_count = timer_worker.size(); project_words("timer_worker.", timer_worker);
+    } else append_error(error);
+    npdrm_keys::State private_keys;
+    const auto* keys = g_fxo->is_init<loaded_npdrm_keys>() ? &g_fxo->get<loaded_npdrm_keys>() : nullptr;
+    if (npdrm_keys::capture(keys, {generation, true}, private_keys, error)) {
+      // Private crypto material contributes ALL canonical words to the witness,
+      // but never to the diagnostic JSON trace or stderr.
+      kernel_words.text("npdrm_keys"); kernel_words.word(private_keys.words.size());
+      Hash private_digest; private_digest.text("rpcs3-private-npdrm-v1");
+      for (const auto& word : private_keys.words) {
+        kernel_words.text(word.first); kernel_words.word(word.second);
+        private_digest.text(word.first); private_digest.word(word.second);
+      }
+      result.npdrm_words_count = private_keys.words.size();
+      result.semantic_trace.emplace_back("npdrm_keys.private_words_count", private_keys.words.size());
+      result.semantic_trace.emplace_back("npdrm_keys.private_digest", private_digest.value);
+    } else append_error(error);
+    result.kernel_subset = kernel_words.value;
+    std::sort(present.begin(), present.end()); std::sort(known.begin(), known.end());
+    std::set_difference(present.begin(), present.end(), known.begin(), known.end(), std::back_inserter(result.unsupported_lv2_ids));
+    const auto& native_map = g_fxo->get<id_manager::id_map<lv2_obj>>();
+    for (size_t index = 0; index < native_map.vec_data.size(); ++index) {
+      const auto& key = native_map.vec_keys[index];
+      if (native_map.vec_data[index].observe()) {
+        result.lv2_types.emplace_back(key.value(), key.type());
+        if (std::binary_search(result.unsupported_lv2_ids.begin(), result.unsupported_lv2_ids.end(), key.value()))
+          result.unsupported_lv2_types.emplace_back(key.value(), key.type());
+      }
+    }
+    if (!result.unsupported_lv2_ids.empty() && result.coverage_error.empty()) result.coverage_error = "unsupported present LV2 object IDs";
+  }
+  std::vector<uint32_t> rsx_words;
+  if (!::emucap_rpcs3::rsx::capture_method_bank(::rsx::method_registers, rsx_words, error)) return false;
+  Hash bank;
+  bank.text("rpcs3-rsx-method-bank-subset-v1"); bank.word(rsx_words.size());
+  for (auto word : rsx_words) bank.word(word);
+  result.rsx_bank_subset = bank.value;
+  if (const auto* renderer = ::rsx::get_current_renderer()) {
+    device::FrozenBoundary boundary;
+    boundary.generation = generation;
+    boundary.phase = renderer->is_initialized ? device::Phase::initialized : device::Phase::ready;
+    // The caller's guard attests CPU/HLE/auxiliary actors plus the independent
+    // renderer hold. The native accessor itself rejects unknown GPU backing.
+    boundary.all_writers_excluded = frozen();
+    boundary.workers_acknowledged = boundary.all_writers_excluded;
+    std::vector<uint32_t> device_words;
+    if (device::capture(*renderer, boundary, device_words, result.device_error)) {
+      Hash projected;
+      projected.text("rpcs3-rsx-native-device-subset-v2"); projected.word(device_words.size());
+      for (auto word : device_words) projected.word(word);
+      result.rsx_device_subset = projected.value;
+    }
+  } else result.device_error = "RSX renderer unavailable";
+  native_audio::Words audio_words;
+  if (native_audio::capture(generation, audio_words, error)) {
+    Hash audio;
+    audio.text("rpcs3-native-NoAudio-v1"); audio.word(audio_words.size());
+    for (const auto& word : audio_words) {
+      audio.text(word.first); audio.word(word.second);
+      result.semantic_trace.emplace_back("device." + word.first, word.second);
+    }
+    result.audio_subset = audio.value;
+  } else {
+    if (!result.device_error.empty()) result.device_error += "; ";
+    result.device_error += error;
+  }
+  if (!frozen()) { error = "native observation invalidated by cancellation/resume"; return false; }
+  output = std::move(result);
+  error.clear();
+  return true;
+}
+}
