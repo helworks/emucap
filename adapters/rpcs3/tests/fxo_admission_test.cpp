@@ -34,7 +34,18 @@ int main(int argc,char**) {
     proofs[0].complete=true;proofs[0].generation=6;check(!a::admit(a::pin,census,proofs,7,error),"stale runtime birth/capture receipt rejects");
     proofs[0].generation=7;proofs[0].words=0;check(!a::admit(a::pin,census,proofs,7,error),"runtime placeholders reject");
   }
-  for(auto name:{"named_thread<watchdog_t>","vfs_manager","pad_info"}) {
+  // The integrated private profile captured these own fields in two fresh
+  // processes. Each still needs its OWN successful typed capture and retained
+  // writer/lifetime proof; the complete backend witness remains partial.
+  for(auto name:{"gcm_config","avconf_manager","rsx::avconf","cell_resc_manager","libio_sys_config","system_sw_version","board_storage","game_exec_data","sceNpEulaCallbacksRegistered","current_trophy_name","thread_index_allocator","service_event_id"}) {
+    census={name};proofs={{name,7,22,true}};
+    check(a::classify(name).kind==a::Kind::projected&&a::admit(a::pin,census,proofs,7,error),"reviewed live own-field family requires its individual complete typed receipt");
+    check(!a::admit(a::pin,census,{},7,error),"own-field family name alone cannot prove writers, lifetimes or capture");
+    proofs[0].complete=false;check(!a::admit(a::pin,census,proofs,7,error),"partial own-field receipt rejects");
+    proofs[0].complete=true;proofs[0].generation=6;check(!a::admit(a::pin,census,proofs,7,error),"stale own-field receipt rejects");
+    proofs[0].generation=7;proofs[0].words=0;check(!a::admit(a::pin,census,proofs,7,error),"own-field zero placeholders reject");
+  }
+  for(auto name:{"named_thread<watchdog_t>","vfs_manager","pad_info","usio_memory","named_thread<usb_handler_thread>","named_thread<lv2_timer_thread>","rsx::vblank_thread"}) {
     census={name};proofs={{name,7,22,true}};
     check(!a::admit(a::pin,census,proofs,7,error),"unreviewed native family cannot be blessed by a generic receipt");
   }
