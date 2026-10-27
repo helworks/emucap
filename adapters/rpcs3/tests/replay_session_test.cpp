@@ -67,6 +67,55 @@ int main() {
         auto no_apply=[&](const Event&,std::string&) { ++callbacks; return true; };
         assert(replay.checkpoint(0,{30,1,30},no_apply,capture,error)==Result::failed && callbacks==0);
     }
+    // Each domain independently gates save and restore. A failed target must
+    // remain stopped even if the next capture would provide corrected data.
+    const char* domain_names[]={"RAM","CPU","kernel","devices"};
+    for(size_t domain=0;domain<complete.domains.size();++domain) {
+        const Position target{30,1,30};
+        Snapshot boundary{0,{{11,22,33,44}},{},target};
+        const auto boundary_bytes=encode(boundary);
+        auto missing=complete;
+        missing.domains[domain].reset();
+        ReplaySession live;
+        std::vector<uint8_t> sentinel{8,9};
+        assert(!live.save(0,target,missing,sentinel,error));
+        assert((sentinel==std::vector<uint8_t>{8,9}));
+        assert(error==std::string("RPC replay witness unavailable: ")+domain_names[domain]);
+        for(bool absent:{false,true}) {
+            ReplaySession rejected;
+            assert(rejected.begin(boundary_bytes,0,error));
+            unsigned writes=0,reads=0;
+            auto no_events=[&](const Event&,std::string&) { ++writes; return true; };
+            auto wrong_domain=[&](ObservedWitness& out,std::string&) {
+                ++reads;out=complete;
+                if(absent)out.domains[domain].reset();
+                else out.domains[domain]=*complete.domains[domain]+1;
+                return true;
+            };
+            assert(rejected.checkpoint(0,target,no_events,wrong_domain,error)==Result::failed);
+            assert(rejected.replaying()&&writes==0&&reads==1);
+            const auto failure_reason=error;
+            assert(failure_reason==(absent ? std::string("RPC replay witness unavailable: ")+domain_names[domain]
+                                          : "RPC replay four-domain witness mismatch"));
+            auto corrected=[&](ObservedWitness& out,std::string&) {++reads;out=complete;return true;};
+            assert(rejected.checkpoint(0,target,no_events,corrected,error)==Result::failed);
+            assert(error==failure_reason&&writes==0&&reads==1);
+            assert(!rejected.record({0,0,0,0,{},target},error));
+            assert(!rejected.save(0,target,complete,sentinel,error));
+            assert((sentinel==std::vector<uint8_t>{8,9}));
+        }
+        auto zero=complete;zero.domains[domain]=0;
+        std::vector<uint8_t> zero_bytes;
+        assert(live.save(0,target,zero,zero_bytes,error));
+        Snapshot decoded_zero;
+        assert(decode(zero_bytes,decoded_zero,error)&&decoded_zero.witness[domain]==0);
+        ReplaySession restored_zero;
+        assert(restored_zero.begin(zero_bytes,0,error));
+        auto unexpected_apply=[](const Event&,std::string&) {assert(false);return false;};
+        auto capture_zero=[&](ObservedWitness& out,std::string&) {out=zero;return true;};
+        assert(restored_zero.checkpoint(0,target,unexpected_apply,capture_zero,error)==Result::restored);
+        assert(!restored_zero.replaying());
+    }
     ReplaySession atomic;
     assert(atomic.record({0,0,0,7,{},Position{}},error));
     auto broken=bytes; broken.pop_back();
