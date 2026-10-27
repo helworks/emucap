@@ -33,13 +33,15 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   const auto expected_generation=captured.capture_generation;
   const auto expected_serial=captured.capture_serial;
   const auto expected_origin=captured.identity_origin;
+  const auto expected_lifecycle=captured.lifecycle;
   const auto same_capture=[&] {
     const auto& origin=captured.identity_origin;
     if(!captured.capture_complete||captured.capture_generation!=expected_generation||
        expected_generation!=generation||captured.capture_serial!=expected_serial||
        captured.exact_identity_complete!=expected_exact||
        origin.generation!=expected_origin.generation||origin.serial!=expected_origin.serial||
-       origin.reader!=expected_origin.reader||origin.idm_lock!=expected_origin.idm_lock) {
+       origin.reader!=expected_origin.reader||origin.idm_lock!=expected_origin.idm_lock||
+       captured.lifecycle!=expected_lifecycle) {
       error="Native Root capture provenance changed during callback";return false;
     }
     return !expected_exact||(cut&&validate_exact_origin(generation,captured,*cut,error));
@@ -79,6 +81,36 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   };
   if(!measured(captured.own_fields_status)||!measured(captured.service_status)) {
     error="duplicate actual typed Root capture receipt";return false;
+  }
+  if(captured.lifecycle) {
+    const lifecycle_state::Origin expected{captured.identity_origin.generation,
+      captured.identity_origin.serial,captured.identity_origin.reader,captured.identity_origin.idm_lock};
+    if(!cut||!captured.exact_identity_complete||captured.lifecycle->origin!=expected||
+       captured.lifecycle->families.size()!=3) {
+      error="individual lifecycle producer origin/completeness unavailable";return false;
+    }
+    std::array<bool,3> seen{};
+    for(const auto& family:captured.lifecycle->families) {
+      const auto kind=static_cast<uint32_t>(family.family);
+      if(kind<1||kind>3||seen[kind-1]||family.origin!=expected||!family.presence_known) {
+        error="stale/foreign/duplicate individual lifecycle receipt";return false;
+      }
+      seen[kind-1]=true;
+      if(family.outcome==lifecycle_state::Outcome::captured) {
+        const auto name=std::string(lifecycle_state::family_name(family.family));
+        if(!family.present||family.words.empty()||!typed.emplace(name,family.words.size()).second) {
+          error="invalid individual initialized lifecycle receipt";return false;
+        }
+        proofs.push_back({name,captured.capture_generation,family.words.size(),true});
+      } else if(family.outcome==lifecycle_state::Outcome::absent) {
+        if(family.present||family.words.empty()) {
+          error="invalid individual lifecycle absence";return false;
+        }
+      } else if(!family.words.empty()) {
+        error="unsupported lifecycle family cannot publish typed words";return false;
+      }
+    }
+    result.lifecycle_status=captured.lifecycle->families;
   }
   std::map<uint64_t,const observe::Partial::ExactIdentity*> exact;
   if(captured.exact_identity_complete) {
@@ -173,6 +205,24 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
   root.set("typed_count",Json(static_cast<unsigned long long>(status.typed_count)));
   root.set("raw_metadata_only",Json(true));root.set("canonical_admission_census",Json(false));
   root.set("exact_identity_diagnostics",Json(status.exact_identity_diagnostics));
+  Json lifecycle=Json::array();
+  for(const auto& family:status.lifecycle_status) {
+    Json row=Json::object();row.set("family",Json(std::string(lifecycle_state::family_name(family.family))));
+    row.set("status",Json(family.outcome==lifecycle_state::Outcome::captured?"captured":
+                         family.outcome==lifecycle_state::Outcome::absent?"absent":"unsupported"));
+    row.set("presence_known",Json(family.presence_known));row.set("present",Json(family.present));
+    row.set("generation",Json(static_cast<unsigned long long>(family.origin.generation)));
+    row.set("capture_serial",Json(static_cast<unsigned long long>(family.origin.serial)));
+    row.set("words",Json(static_cast<unsigned long long>(family.words.size())));
+    Json values=Json::array();
+    for(const auto& word:family.words) {
+      Json item=Json::object();item.set("key",Json(word.first));
+      item.set("value",Json(static_cast<unsigned long long>(word.second)));values.push(std::move(item));
+    }
+    row.set("values",values);
+    row.set("reason",Json(family.reason));lifecycle.push(std::move(row));
+  }
+  root.set("lifecycle_status",lifecycle);
   root.set("missing_contracts",Json::strings(status.missing_contracts));
   root.set("verified_provenance_negatives",Json::strings(status.verified_provenance_negatives));
   root.set("admission_error",Json(status.admission_error));

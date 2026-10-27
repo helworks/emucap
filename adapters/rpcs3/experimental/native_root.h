@@ -77,6 +77,7 @@ struct Status {
   bool attempted=false, admitted=false;
   bool exact_identity_diagnostics=false;
   std::vector<Family> families;
+  std::vector<lifecycle_state::FamilyCapture> lifecycle_status;
   std::vector<std::string> missing_contracts;
   std::vector<std::string> verified_provenance_negatives;
   std::string admission_error;

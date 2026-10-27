@@ -7,6 +7,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "emucap_rpcs3_lifecycle_state.h"
 namespace emucap_rpcs3::observe {
 struct IdentityOrigin {
   uint64_t generation=0,serial=0;
@@ -27,6 +28,7 @@ struct Partial {
   std::string exact_identity_error;
   std::vector<ExactIdentity> exact_identities;
   std::vector<std::string> raw_fxo_types;
+  std::optional<lifecycle_state::Individual> lifecycle;
   struct ProjectionStatus {std::string family,status,reason;uint64_t words=0;};
   std::optional<uint64_t> ram, cpu, rsx_bank_subset, rsx_device_subset, kernel_subset, audio_subset;
   uint64_t allocated_pages = 0, cpu_count = 0, known_kernel_objects = 0;

@@ -16,8 +16,10 @@ native_sdk = (adapter / 'work/rpcs3').resolve()
 build = (native_sdk / 'build-emucap')
 commands = json.loads((build / 'compile_commands.json').read_text())
 identity_sdk = '--identity-sdk' in sys.argv
-assert not identity_sdk or '--link' not in sys.argv, 'identity SDK mode cannot link/run Native'
-if not identity_sdk:
+lifecycle_sdk = '--lifecycle-sdk' in sys.argv
+syntax_sdk = identity_sdk or lifecycle_sdk
+assert not syntax_sdk or '--link' not in sys.argv, 'SDK mode cannot link/run Native'
+if not syntax_sdk:
     for test in ('scheduler','boundary','dispatch','scheduler-device','scheduler-delegate'):
         subprocess.run(['bash',str(adapter/f'tests/test-{test}.sh')],check=True)
 cache = adapter / 'work/scheduler/objects'
@@ -78,6 +80,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     subprocess.run(['python3',str(adapter/'experimental/apply-diagnostic-identity-hooks.py'),
                     str(native_sdk),str(overlay/'rpcs3')],check=True)
     diagnostic_units=json.loads((overlay/'rpcs3/diagnostic-identity-manifest.json').read_text())
+    subprocess.run(['python3',str(adapter/'experimental/apply-lifecycle-state-hooks.py'),
+                    str(native_sdk),str(overlay/'rpcs3')],check=True)
+    lifecycle_units=json.loads((overlay/'rpcs3/lifecycle-state-manifest.json').read_text())
     for helper in ('vm-globals', 'sysutil', 'bgm-state', 'spu-group-state'):
         subprocess.run(['python3', str(adapter / ('experimental/apply-' + helper + '-hooks.py')),
                         str(native_sdk), str(overlay / 'rpcs3')], check=True)
@@ -183,6 +188,10 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     pairs += [(adapter / 'experimental/native_root.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/admission_observer.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'host/emucap_rpcs3_diagnostic_identity.cpp', '/emucap/emucap_rpcs3.cpp')]
+    pairs += [(adapter/'experimental/native_lifecycle.cpp','/emucap/emucap_rpcs3.cpp'),
+              (adapter/'host/emucap_rpcs3_lifecycle_state.cpp','/emucap/emucap_rpcs3.cpp')]
+    for unit in lifecycle_units['units']:
+        pairs.append((Path(unit['overlay']),'/'+str(Path(unit['original']).relative_to(native_sdk/'rpcs3'))))
     for unit in diagnostic_units['units']:
         pairs.append((Path(unit['overlay']),'/'+str(Path(unit['original']).relative_to((native_sdk / 'rpcs3')))))
     pairs += [(adapter / 'experimental/native_fxo_lifetime.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -275,8 +284,11 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     objects = []
     sdk_checked=[]
     for index, (source, suffix) in enumerate(pairs):
-        if identity_sdk and source.name not in ('native_observe.cpp','native_root.cpp',
-            'emucap_rpcs3_diagnostic_identity.cpp','cellNetCtl.cpp','nv4097.cpp'):
+        sdk_names=({'native_observe.cpp','native_root.cpp','emucap_rpcs3_diagnostic_identity.cpp',
+                    'cellNetCtl.cpp','nv4097.cpp'} if identity_sdk else
+                   {'native_observe.cpp','native_root.cpp','native_lifecycle.cpp',
+                    'emucap_rpcs3_lifecycle_state.cpp','PPUThread.cpp','SPUThread.cpp','sys_fs.cpp'})
+        if syntax_sdk and source.name not in sdk_names:
             continue
         entry = next(row for row in commands if row['file'].endswith(suffix))
         args = shlex.split(entry['command'])
@@ -293,12 +305,12 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             old = json.loads(metadata.read_text())
             reuse = old['signature'] == signature and all(Path(p).exists() and digest(Path(p)) == h for p, h in old['headers'].items())
             reuse = reuse and all(generated.get(p) == h for p, h in old.get('overlay_headers', {}).items())
-        if reuse and not identity_sdk:
+        if reuse and not syntax_sdk:
             print('reuse isolated', source.name, flush=True)
             objects.append(str(output))
             continue
         for i, arg in enumerate(args):
-            if arg == '-o': args[i + 1] = str(overlay/(source.name+'.syntax.o')) if identity_sdk else str(output)
+            if arg == '-o': args[i + 1] = str(overlay/(source.name+'.syntax.o')) if syntax_sdk else str(output)
             elif arg == '-c': args[i + 1] = str(source)
         native_root = native_sdk
         original_parent = Path(entry['file']).parent
@@ -317,15 +329,15 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                      '-I' + str((native_sdk / 'rpcs3/Emu/RSX/NV47/FW')),
                      *quote_args, '-iquote', str(original_parent)]
         dependencies = output.with_suffix('.d')
-        if not identity_sdk: args[1:1] = ['-MD', '-MF', str(dependencies)]
+        if not syntax_sdk: args[1:1] = ['-MD', '-MF', str(dependencies)]
         if diagnostic_flag: args.insert(1, '-DEMUCAP_RPCS3_DIAGNOSTIC_TRACE=1')
         if static_flag: args.insert(1, '-DEMUCAP_RPCS3_STATIC_PROFILE=1')
         if own_flag: args.insert(1, '-DEMUCAP_RPCS3_OWN_FIELDS=1')
         if fxo_flag: args.insert(1, '-DEMUCAP_RPCS3_FXO_LIFETIME_HOOKS=1')
-        if identity_sdk: args[1:1]=['-fsyntax-only','-O0','-fno-lto']
-        print('SDK syntax' if identity_sdk else 'compile isolated', source.name, flush=True)
+        if syntax_sdk: args[1:1]=['-fsyntax-only','-O0','-fno-lto']
+        print('SDK syntax' if syntax_sdk else 'compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
-        if identity_sdk:
+        if syntax_sdk:
             sdk_checked.append(source.name)
             continue
         assert output.stat().st_size > 0
@@ -432,10 +444,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 {'passed': True, 'tags': vblank_tags, 'executable_sha256': first['executable_sha256'],
                  'events': first['vblank_events'], 'clock': first['vblank_logical_rate']}, indent=2))
             print('actual native RSX VBlank 60Hz events/driver timestamps identical across fresh processes', flush=True)
-if identity_sdk:
-    assert set(sdk_checked)=={'native_observe.cpp','native_root.cpp',
-        'emucap_rpcs3_diagnostic_identity.cpp','cellNetCtl.cpp','nv4097.cpp'}
-    print('identity SDK syntax PASS:',','.join(sdk_checked),
+if syntax_sdk:
+    assert set(sdk_checked)==sdk_names
+    print('projection SDK syntax PASS:',','.join(sdk_checked),
           '; no Native link/run or cached object/dependency writes')
 else:
     print('native scheduler and', len(inputs), 'patched inputs compiled; active inputs/objects untouched')

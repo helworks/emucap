@@ -4,6 +4,7 @@
 #include "stdafx.h"
 #include "native_observe.h"
 #include "native_root.h"
+#include "native_lifecycle.h"
 #include "native_fxo_lifetime.h"
 #include "native_scheduler.h"
 #include "native_resources.h"
@@ -96,6 +97,24 @@ bool write_trace(const Partial& state, uint64_t tick, uint64_t actor, uint64_t s
   };
   metadata.set("own_fields_status",statuses(state.own_fields_status));
   metadata.set("service_status",statuses(state.service_status));
+  Json lifecycle=Json::array();
+  if(state.lifecycle)for(const auto& value:state.lifecycle->families) {
+    Json row=Json::object();row.set("family",Json(std::string(lifecycle_state::family_name(value.family))));
+    row.set("status",Json(value.outcome==lifecycle_state::Outcome::captured?"captured":
+                         value.outcome==lifecycle_state::Outcome::absent?"absent":"unsupported"));
+    row.set("presence_known",Json(value.presence_known));row.set("present",Json(value.present));
+    row.set("generation",Json(static_cast<unsigned long long>(value.origin.generation)));
+    row.set("capture_serial",Json(static_cast<unsigned long long>(value.origin.serial)));
+    row.set("words",Json(static_cast<unsigned long long>(value.words.size())));
+    Json values=Json::array();
+    for(const auto& word:value.words) {
+      Json item=Json::object();item.set("key",Json(word.first));
+      item.set("value",Json(static_cast<unsigned long long>(word.second)));values.push(std::move(item));
+    }
+    row.set("values",values);
+    row.set("reason",Json(value.reason));lifecycle.push(std::move(row));
+  }
+  metadata.set("lifecycle_status",lifecycle);
   std::string header = metadata.dump();
   header.pop_back();
   const std::string temporary = path + ".tmp";
@@ -401,6 +420,16 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
       }, idm::unlocked);
     }
     std::sort(container_refs.begin(), container_refs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    if(identity_cut) {
+      std::vector<lifecycle_state::ContainerRef> lifecycle_refs;
+      // This helper accepts actual IDM containers, not the separate global
+      // FXO allocator alias UINT32_MAX. Unknown family IDs remain unsupported.
+      for(const auto& entry:container_refs)if(entry.first!=UINT32_MAX)
+        lifecycle_refs.push_back({entry.second,entry.first});
+      lifecycle_state::Individual lifecycle;
+      if(!native_lifecycle::capture(*identity_cut,result,frozen,lifecycle_refs,lifecycle,error))return false;
+      result.lifecycle=std::move(lifecycle);
+    }
     vm_globals::ResolveContainer resolve_container = [&](const lv2_memory_container* pointer) -> std::optional<uint32_t> {
       for (const auto& entry : container_refs) if (entry.second == pointer) return entry.first;
       return std::nullopt;
