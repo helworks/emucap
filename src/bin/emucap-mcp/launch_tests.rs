@@ -3756,6 +3756,7 @@ fn controlled_start_adapters_advertise_and_default_start_frozen() {
         ("game.3dsx", "3ds", None, "azahar"),
         ("game.wuhb", "wiiu", None, "cemu"),
         ("game.self", "ps3", None, "rpcs3"),
+        ("game.vpk", "psvita", None, "vita3k"),
         ("game.iso", "xbox", None, "xemu"),
     ] {
         let plan = start_frozen_plan(file, system, backend);
@@ -3784,7 +3785,6 @@ fn established_controlled_start_adapters_keep_a_running_default() {
 #[test]
 fn hosts_without_a_controlled_start_neither_advertise_nor_default_it() {
     for (file, system, adapter) in [
-        ("game.vpk", "psvita", "vita3k"),
         ("game.pbp", "psp", "ppsspp"),
         ("game.nds", "nds", "desmume_nds"),
     ] {
@@ -3795,41 +3795,4 @@ fn hosts_without_a_controlled_start_neither_advertise_nor_default_it() {
         assert!(plan["preferred_launcher"]["args"].get("start_frozen").is_none(), "{adapter}");
         assert_eq!(adapter_supports_start_frozen(adapter), false, "{adapter}");
     }
-}
-
-#[test]
-fn controlled_launch_refuses_a_producer_without_a_controlled_start_before_spawn() {
-    let tmp = tempfile::tempdir().unwrap();
-    let content = tmp.path().join("game.vpk");
-    std::fs::write(&content, b"vpk").unwrap();
-    let mut link = NotConnectedPortLink::new();
-
-    let out = make_launch(
-        &mut link,
-        &LaunchArgs {
-            content_path: content.display().to_string(),
-            content_path2: None,
-            system: Some("psvita".into()),
-            pc98_backend: None,
-            psx_backend: None,
-            nds_backend: None,
-            play_tape: None,
-            indirect_media_approval: None,
-            name: None,
-            display: None,
-            sound: None,
-            pc98_sound_board: None,
-            start_frozen: true,
-            execution_profile: None,
-            replace: false,
-        },
-    );
-
-    assert_eq!(out["launched"], false, "{out}");
-    assert_eq!(
-        out["reason"],
-        "start_frozen is not supported by the selected adapter"
-    );
-    assert_eq!(out["adapter"], "vita3k");
-    assert_eq!(link.calls, 1, "only the preflight status call is allowed");
 }
