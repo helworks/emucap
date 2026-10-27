@@ -6,6 +6,8 @@
 #include "Emu/Cell/lv2/sys_timer.h"
 #include "Emu/Cell/lv2/sys_lwmutex.h"
 #include "Emu/Cell/lv2/sys_lwcond.h"
+#include "Emu/Cell/lv2/sys_event_flag.h"
+#include "Emu/Cell/lv2/sys_rwlock.h"
 #endif
 #include "emucap_rpcs3_kernel.h"
 
@@ -97,6 +99,23 @@ struct Port : Base {
   std::shared_ptr<Queue> queue;
   Port(std::int32_t t, std::uint64_t n) : type(t), name(n) {}
 };
+struct EventFlag : Base {
+  const std::uint32_t protocol;
+  const std::uint64_t key;
+  const std::int32_t type;
+  const std::uint64_t name;
+  Atomic<std::uint64_t> pattern;
+  Ppu* sq{};
+  EventFlag(std::uint32_t p, std::uint64_t k, std::int32_t t, std::uint64_t n, std::uint64_t v)
+      : protocol(p), key(k), type(t), name(n), pattern(v) {}
+};
+struct RwLock : Base {
+  const std::uint32_t protocol;
+  const std::uint64_t key, name;
+  Atomic<std::int64_t> owner{0};
+  Ppu* rq{}; Ppu* wq{};
+  RwLock(std::uint32_t p, std::uint64_t k, std::uint64_t n) : protocol(p), key(k), name(n) {}
+};
 auto lwmutex() { return LwMutex{}; }
 auto lwcond() { return LwCond{}; }
 auto queue(std::uint32_t id) { return std::make_shared<Queue>(id); }
@@ -106,6 +125,8 @@ using Semaphore = lv2_sema;
 using Queue = lv2_event_queue;
 using Timer = lv2_timer;
 using Port = lv2_event_port;
+using EventFlag = lv2_event_flag;
+using RwLock = lv2_rwlock;
 auto lwmutex() { return lv2_lwmutex(1, vm::ptr<sys_lwmutex_t>::make(0x30000), 0x1234); }
 auto lwcond() { return lv2_lwcond(0x5678, 0x95000100, 1, vm::ptr<sys_lwcond_t>::make(0x30020)); }
 auto queue(std::uint32_t id) {
@@ -316,6 +337,31 @@ void run() {
   Port invalid_port(2, 0);
   check(!k::capture_event_port(0x0e000300, invalid_port, refs, port_repeat, error),
         "unknown port type rejected");
+  EventFlag flag(1, 0x123456789abcdef0ull, 0x20000, 77, 0x8000000000000001ull);
+  point(flag.sq, &first);
+  k::State flag_state, sync_repeat;
+  success(k::capture_event_flag(0x98000100, flag, refs, flag_state, error), error);
+  check(word(flag_state, "pattern") == 0x8000000000000001ull &&
+        word(flag_state, "waiter.1") == p1_id, "event flag retains high pattern bits and waiter order");
+  flag.pattern = 0x8000000000000000ull;
+  success(k::capture_event_flag(0x98000100, flag, refs, sync_repeat, error), error);
+  check(!equal(flag_state, sync_repeat), "single event pattern bit changes witness");
+  RwLock rw(2, 88, 99);
+  rw.owner = -0x1000000ll;
+  point(rw.rq, &first); point(rw.wq, &second);
+  k::State rw_state;
+  success(k::capture_rwlock(0x88000100, rw, refs, rw_state, error), error);
+  check(word(rw_state, "owner") == static_cast<std::uint64_t>(std::int64_t{-0x1000000ll}) &&
+        word(rw_state, "reader.0") == p0_id && word(rw_state, "reader.1") == p1_id &&
+        word(rw_state, "writer.0") == p1_id && word(rw_state, "writer.count") == 1,
+        "rwlock preserves exact signed owner and independent ordered queues");
+  rw.owner = 4;
+  success(k::capture_rwlock(0x88000100, rw, refs, sync_repeat, error), error);
+  check(word(sync_repeat, "owner") == 4 && !equal(rw_state, sync_repeat), "reader count differs from writer ownership");
+  sync_repeat = rw_state;
+  point(rw.wq, reinterpret_cast<Ppu*>(std::uintptr_t{1}));
+  check(!k::capture_rwlock(0x88000100, rw, refs, sync_repeat, error) && equal(rw_state, sync_repeat),
+        "unknown rwlock writer fails atomically without dereferencing pointer");
 
   k::State sentinel = original;
   auto reject = [&](bool ok) {

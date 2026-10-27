@@ -11,7 +11,7 @@ namespace emucap_rpcs3::kernel {
 // LV2 SUBSET only, field inventory at RPCS3 pin
 // 2d103407f8715a4feff64012bd2d195878965822: sys_mutex.h, sys_semaphore.h,
 // sys_event.h, sys_timer.h, sys_lwmutex.h, sys_lwcond.h and their shared
-// lv2_obj base in sys_sync.h.
+// sys_event_flag.h, sys_rwlock.h and lv2_obj base in sys_sync.h.
 //
 // Caller owns a single valid frozen boundary: pin all object/PPU lifetimes,
 // exclude object creation/destruction and ALL writers of these fields/queues
@@ -26,7 +26,7 @@ namespace emucap_rpcs3::kernel {
 // successful capture/canonicalize of this subset cannot certify full coverage.
 enum class ObjectKind : std::uint32_t {
   mutex = 1, semaphore = 2, event_queue = 3, timer = 4,
-  lwmutex = 5, lwcond = 6, event_port = 7
+  lwmutex = 5, lwcond = 6, event_port = 7, event_flag = 8, rwlock = 9
 };
 using Words = std::vector<std::pair<std::string, std::uint64_t>>;
 struct State {
@@ -41,7 +41,8 @@ inline bool known_kind(ObjectKind kind) {
   return kind == ObjectKind::mutex || kind == ObjectKind::semaphore ||
          kind == ObjectKind::event_queue || kind == ObjectKind::timer ||
          kind == ObjectKind::lwmutex || kind == ObjectKind::lwcond ||
-         kind == ObjectKind::event_port;
+         kind == ObjectKind::event_port || kind == ObjectKind::event_flag ||
+         kind == ObjectKind::rwlock;
 }
 inline void word(State& state, std::string name, std::uint64_t value) {
   state.words.emplace_back(std::move(name), value);
@@ -103,7 +104,8 @@ public:
     for (const auto& q : queues_) if (q.address == address) { id = q.id; return true; }
     return false;
   }
-  bool append_waiters(State& state, const void* first, std::string& error) const {
+  bool append_waiters(State& state, const void* first, std::string& error,
+                      const std::string& prefix = "waiter") const {
     std::vector<std::uint32_t> order;
     for (auto current = first; current;) {
       const auto p = std::find_if(ppus_.begin(), ppus_.end(),
@@ -115,9 +117,9 @@ public:
       order.push_back(p->id);
       current = p->next;
     }
-    detail::word(state, "waiter.count", order.size());
+    detail::word(state, prefix + ".count", order.size());
     for (std::size_t i = 0; i < order.size(); ++i)
-      detail::word(state, "waiter." + std::to_string(i), order[i]);
+      detail::word(state, prefix + "." + std::to_string(i), order[i]);
     return true;
   }
 };
@@ -282,6 +284,42 @@ bool capture_event_port(std::uint32_t id, const NativePort& port,
   detail::word(state, "name", port.name);
   detail::word(state, "is_busy", port.is_busy.load());
   detail::word(state, "queue", queue_id);
+  output = std::move(state);
+  error.clear();
+  return true;
+}
+
+template <typename NativeFlag>
+bool capture_event_flag(std::uint32_t id, const NativeFlag& flag,
+                        const References& refs, State& output, std::string& error) {
+  if (!id) return detail::fail(error, "event flag has no guest ID");
+  State state{ObjectKind::event_flag, id, {}};
+  detail::word(state, "exists", flag.exists.load());
+  detail::word(state, "protocol", static_cast<std::uint32_t>(flag.protocol));
+  detail::word(state, "key", flag.key);
+  detail::word(state, "type", static_cast<std::uint64_t>(static_cast<std::int64_t>(flag.type)));
+  detail::word(state, "name", flag.name);
+  detail::word(state, "pattern", flag.pattern.load());
+  if (!refs.append_waiters(state, flag.sq, error)) return false;
+  output = std::move(state);
+  error.clear();
+  return true;
+}
+
+template <typename NativeRwLock>
+bool capture_rwlock(std::uint32_t id, const NativeRwLock& lock,
+                    const References& refs, State& output, std::string& error) {
+  if (!id) return detail::fail(error, "rwlock has no guest ID");
+  State state{ObjectKind::rwlock, id, {}};
+  detail::word(state, "exists", lock.exists.load());
+  detail::word(state, "protocol", static_cast<std::uint32_t>(lock.protocol));
+  detail::word(state, "key", lock.key);
+  detail::word(state, "name", lock.name);
+  // Native owner encodes both reader count and writer ownership. Preserve the
+  // entire signed value; interpreting it as a single PPU ID would lose state.
+  detail::word(state, "owner", static_cast<std::uint64_t>(static_cast<std::int64_t>(lock.owner.load())));
+  if (!refs.append_waiters(state, lock.rq, error, "reader") ||
+      !refs.append_waiters(state, lock.wq, error, "writer")) return false;
   output = std::move(state);
   error.clear();
   return true;
