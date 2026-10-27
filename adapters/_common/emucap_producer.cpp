@@ -877,20 +877,22 @@ void Producer::serve_handoff() {
 	connected_ = true;
 	auto line = [](std::string text) { text.push_back('\n'); return text; };
 	bool alive = true;
-	std::string startup_failure;
-	{
-		std::lock_guard<std::mutex> lock(startup_mutex_);
-		startup_failure = startup_error_;
-	}
-	if (!startup_failure.empty()) {
-		const std::string reply = line(err(handoff_id_, "emulator_error", startup_failure));
-		send_all(fd, reply.data(), reply.size());
-		alive = false;
-	}
-	auto restored = [this] { return restore_validated_.load() && frozen_.load() && halted_.load(); };
-	while (alive && !quit_ && !restored()) {
+	while (alive && !quit_) {
+		bool startup_ready = !backend_.self_paced();
+		std::string startup_failure;
+		{
+			std::lock_guard<std::mutex> lock(startup_mutex_);
+			startup_ready = startup_ready || startup_done_;
+			startup_failure = startup_error_;
+		}
+		if (!startup_failure.empty()) {
+			const std::string reply = line(err(handoff_id_, "emulator_error", startup_failure));
+			send_all(fd, reply.data(), reply.size());
+			alive = false;
+			break;
+		}
+		if (startup_ready && restore_validated_.load() && frozen_.load() && halted_.load()) break;
 		std::this_thread::sleep_for(std::chrono::seconds(1));
-		if (restored()) break;
 		Json w = Json::object();
 		w.set("status", Json("working"));
 		std::string working = line(ok(handoff_id_, w));
@@ -919,7 +921,9 @@ void Producer::serve_handoff() {
 }
 
 void Producer::transport_main() {
-	if (backend_.self_paced()) {
+	// Restart replay can run inside wait_until_ready. Its adopted connection
+	// still needs progress, but serve_handoff gates success on startup + halt.
+	if (backend_.self_paced() && handoff_fd_ < 0) {
 		std::unique_lock<std::mutex> lock(startup_mutex_);
 		startup_cv_.wait(lock, [this] { return quit_ || startup_done_; });
 		if (quit_) return;

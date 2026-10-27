@@ -239,7 +239,7 @@ public:
 	bool quit_requested() const { return quit_.load(); }
 	bool connected() const { return connected_.load(); }
 	// True when this process was started by restart_for_load (EMUCAP_PRODUCER_HANDOFF was set).
-	bool handoff_pending() const { return handoff_fd_ >= 0; }
+	bool handoff_pending() const { return restoring_.load() || handoff_fd_ >= 0; }
 	// The frame the handed-off load_state restores (0 without a handoff).
 	uint64_t handoff_frame() const { return handoff_frame_; }
 	// Read EMUCAP_PRODUCER_HANDOFF without starting the transport (hosts call this before boot to

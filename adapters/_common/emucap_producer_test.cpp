@@ -392,6 +392,35 @@ void self_paced_handoff_waits_for_explicit_restore_validation() {
 	producer.stop();
 }
 
+void self_paced_handoff_reports_working_before_boot_finishes() {
+	ManagedEnvironment environment;
+	int pair[2];
+	check(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "replay boot socketpair created");
+	configure_handoff(pair[1]);
+	StartupBackend backend;
+	Producer producer(backend);
+	check(producer.start(), "long replay producer starts");
+	backend.await_boot_waiter();
+	// The backend remains gated in wait_until_ready. Progress must reach the
+	// adopted connection before replay validation, startup or halt can finish.
+	const auto early = receive_reply(pair[0]);
+	check(early.get("result").get("status").as_string() == "working",
+		"self-paced restore reports progress while boot/replay is still running");
+	check(producer.handoff_pending(), "backend retains restart intent after transport adopts its descriptor");
+	check(producer.notify_restore_validated(), "logical replay checkpoint validates before readiness returns");
+	backend.complete_boot(true);
+	backend.await_halt();
+	const auto waiting_halt = receive_reply(pair[0]);
+	check(waiting_halt.get("result").get("status").as_string() == "working",
+		"boot and replay validation cannot bypass the halt acknowledgement");
+	backend.acknowledge_halt();
+	const auto done = receive_completed(pair[0]);
+	check(done.get("ok").as_bool(), "validated replay completes after acknowledged startup halt");
+	shutdown(pair[0], SHUT_RDWR);
+	close(pair[0]);
+	producer.stop();
+}
+
 void frame_paced_handoff_waits_for_halt_ack_after_validated_entry() {
 	ManagedEnvironment environment;
 	int pair[2];
@@ -439,6 +468,7 @@ void failed_startup_cannot_complete_a_validated_restore() {
 int main() {
 #ifndef _WIN32
 	self_paced_handoff_waits_for_explicit_restore_validation();
+	self_paced_handoff_reports_working_before_boot_finishes();
 	frame_paced_handoff_waits_for_halt_ack_after_validated_entry();
 	failed_startup_cannot_complete_a_validated_restore();
 #endif
