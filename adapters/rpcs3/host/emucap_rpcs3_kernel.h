@@ -11,7 +11,7 @@ namespace emucap_rpcs3::kernel {
 // LV2 SUBSET only, field inventory at RPCS3 pin
 // 2d103407f8715a4feff64012bd2d195878965822: sys_mutex.h, sys_semaphore.h,
 // sys_event.h, sys_timer.h, sys_lwmutex.h, sys_lwcond.h and their shared
-// sys_event_flag.h, sys_rwlock.h and lv2_obj base in sys_sync.h.
+// sys_event_flag.h, sys_rwlock.h, sys_cond.h and lv2_obj base in sys_sync.h.
 //
 // Caller owns a single valid frozen boundary: pin all object/PPU lifetimes,
 // exclude object creation/destruction and ALL writers of these fields/queues
@@ -26,7 +26,7 @@ namespace emucap_rpcs3::kernel {
 // successful capture/canonicalize of this subset cannot certify full coverage.
 enum class ObjectKind : std::uint32_t {
   mutex = 1, semaphore = 2, event_queue = 3, timer = 4,
-  lwmutex = 5, lwcond = 6, event_port = 7, event_flag = 8, rwlock = 9
+  lwmutex = 5, lwcond = 6, event_port = 7, event_flag = 8, rwlock = 9, cond = 10
 };
 using Words = std::vector<std::pair<std::string, std::uint64_t>>;
 struct State {
@@ -42,7 +42,7 @@ inline bool known_kind(ObjectKind kind) {
          kind == ObjectKind::event_queue || kind == ObjectKind::timer ||
          kind == ObjectKind::lwmutex || kind == ObjectKind::lwcond ||
          kind == ObjectKind::event_port || kind == ObjectKind::event_flag ||
-         kind == ObjectKind::rwlock;
+         kind == ObjectKind::rwlock || kind == ObjectKind::cond;
 }
 inline void word(State& state, std::string name, std::uint64_t value) {
   state.words.emplace_back(std::move(name), value);
@@ -55,6 +55,7 @@ class References {
   std::vector<Ppu> ppus_;
   std::vector<Queue> queues_;
   std::vector<Queue> lwmutexes_;
+  std::vector<Queue> mutexes_;
 public:
   // Only register actual, enumerated PPU/event-queue objects, not arbitrary
   // cpu_thread or external addresses. Native-field template instantiations are
@@ -99,6 +100,20 @@ public:
   bool known_lwmutex_id(std::uint32_t id) const {
     return std::any_of(lwmutexes_.begin(), lwmutexes_.end(),
                        [id](const Queue& m) { return m.id == id; });
+  }
+  template <typename NativeMutex>
+  bool add_mutex(std::uint32_t id, const NativeMutex& mutex, std::string& error) {
+    if (!id) return detail::fail(error, "mutex reference has no guest ID");
+    for (const auto& m : mutexes_)
+      if (m.address == &mutex || m.id == id)
+        return detail::fail(error, "duplicate mutex address or guest ID");
+    mutexes_.push_back({&mutex, id});
+    error.clear();
+    return true;
+  }
+  bool mutex_id(const void* address, std::uint32_t& id) const {
+    for (const auto& m : mutexes_) if (m.address == address) { id = m.id; return true; }
+    return false;
   }
   bool event_queue_id(const void* address, std::uint32_t& id) const {
     for (const auto& q : queues_) if (q.address == address) { id = q.id; return true; }
@@ -320,6 +335,25 @@ bool capture_rwlock(std::uint32_t id, const NativeRwLock& lock,
   detail::word(state, "owner", static_cast<std::uint64_t>(static_cast<std::int64_t>(lock.owner.load())));
   if (!refs.append_waiters(state, lock.rq, error, "reader") ||
       !refs.append_waiters(state, lock.wq, error, "writer")) return false;
+  output = std::move(state);
+  error.clear();
+  return true;
+}
+
+template <typename NativeCond>
+bool capture_cond(std::uint32_t id, const NativeCond& condition,
+                  const References& refs, State& output, std::string& error) {
+  if (!id) return detail::fail(error, "condition has no guest ID");
+  std::uint32_t mutex_id = 0;
+  if (!condition.mutex || condition._mutex.get() != condition.mutex ||
+      !refs.mutex_id(condition.mutex, mutex_id) || mutex_id != condition.mtx_id)
+    return detail::fail(error, "condition mutex references disagree or are not pinned under the guest ID");
+  State state{ObjectKind::cond, id, {}};
+  detail::word(state, "exists", condition.exists.load());
+  detail::word(state, "key", condition.key);
+  detail::word(state, "name", condition.name);
+  detail::word(state, "mutex", mutex_id);
+  if (!refs.append_waiters(state, condition.sq, error)) return false;
   output = std::move(state);
   error.clear();
   return true;

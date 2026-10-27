@@ -8,6 +8,7 @@
 #include "Emu/Cell/lv2/sys_lwcond.h"
 #include "Emu/Cell/lv2/sys_event_flag.h"
 #include "Emu/Cell/lv2/sys_rwlock.h"
+#include "Emu/Cell/lv2/sys_cond.h"
 #endif
 #include "emucap_rpcs3_kernel.h"
 
@@ -116,6 +117,16 @@ struct RwLock : Base {
   Ppu* rq{}; Ppu* wq{};
   RwLock(std::uint32_t p, std::uint64_t k, std::uint64_t n) : protocol(p), key(k), name(n) {}
 };
+struct Cond : Base {
+  const std::uint64_t key, name;
+  const std::uint32_t mtx_id;
+  Mutex* mutex;
+  std::shared_ptr<Mutex> _mutex;
+  Ppu* sq{};
+  Cond(std::uint64_t k, std::uint64_t n, std::uint32_t id, std::shared_ptr<Mutex> m)
+      : key(k), name(n), mtx_id(id), mutex(m.get()), _mutex(std::move(m)) {}
+};
+auto shared_mutex_obj() { return std::make_shared<Mutex>(1, 0x10, 0x20, 0x1122, 0x3344); }
 auto lwmutex() { return LwMutex{}; }
 auto lwcond() { return LwCond{}; }
 auto queue(std::uint32_t id) { return std::make_shared<Queue>(id); }
@@ -127,6 +138,8 @@ using Timer = lv2_timer;
 using Port = lv2_event_port;
 using EventFlag = lv2_event_flag;
 using RwLock = lv2_rwlock;
+using Cond = lv2_cond;
+auto shared_mutex_obj() { return stx::make_shared<Mutex>(1, 0x10, 0x20, 0x1122, 0x3344); }
 auto lwmutex() { return lv2_lwmutex(1, vm::ptr<sys_lwmutex_t>::make(0x30000), 0x1234); }
 auto lwcond() { return lv2_lwcond(0x5678, 0x95000100, 1, vm::ptr<sys_lwcond_t>::make(0x30020)); }
 auto queue(std::uint32_t id) {
@@ -362,6 +375,30 @@ void run() {
   point(rw.wq, reinterpret_cast<Ppu*>(std::uintptr_t{1}));
   check(!k::capture_rwlock(0x88000100, rw, refs, sync_repeat, error) && equal(rw_state, sync_repeat),
         "unknown rwlock writer fails atomically without dereferencing pointer");
+  auto associated = shared_mutex_obj();
+  auto relocated_associated = shared_mutex_obj();
+  success(refs.add_mutex(0x85000100, *associated, error), error);
+  success(relocated.add_mutex(0x85000100, *relocated_associated, error), error);
+  Cond cond(11, 22, 0x85000100, associated);
+  Cond moved_cond(11, 22, 0x85000100, relocated_associated);
+  point(cond.sq, &first); point(moved_cond.sq, &moved_first);
+  k::State cond_state, cond_repeat;
+  success(k::capture_cond(0x86000100, cond, refs, cond_state, error), error);
+  success(k::capture_cond(0x86000100, moved_cond, relocated, cond_repeat, error), error);
+  check(equal(cond_state, cond_repeat) && word(cond_state, "mutex") == 0x85000100 &&
+        word(cond_state, "waiter.1") == p1_id, "condition resolves relocated pinned mutex by guest ID");
+  point(cond.sq, &second);
+  success(k::capture_cond(0x86000100, cond, refs, cond_repeat, error), error);
+  check(!equal(cond_state, cond_repeat), "condition wait queue perturbation detected");
+  cond_repeat = cond_state;
+  cond.mutex = relocated_associated.get();
+  check(!k::capture_cond(0x86000100, cond, refs, cond_repeat, error) && equal(cond_state, cond_repeat),
+        "condition raw and owning mutex references must agree");
+  cond.mutex = associated.get();
+  k::References wrong_mutex_id;
+  success(wrong_mutex_id.add_mutex(0x85000200, *associated, error), error);
+  check(!k::capture_cond(0x86000100, cond, wrong_mutex_id, cond_repeat, error),
+        "condition native pointer cannot override guest mutex identity");
 
   k::State sentinel = original;
   auto reject = [&](bool ok) {
