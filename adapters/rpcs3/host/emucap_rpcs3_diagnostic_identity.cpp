@@ -61,4 +61,46 @@ bool identify(std::span<const Entry> entries,std::vector<Receipt>& output,std::s
   }
   return identify_entries(entries,bindings,output,error);
 }
+bool identify_guarded(std::span<const Entry> entries,const Verify& verify,
+    Identification& output,std::string& error) {
+  output={};
+  if(!verify)return fail(error,"exact diagnostic retained-cut verifier missing");
+#if defined(__cpp_exceptions)
+  try {
+#endif
+    if(!verify(error))return false;
+    std::vector<Provider> providers;
+    {
+      auto& reg=registry();std::lock_guard lock(reg.mutex);
+      if(reg.ambiguous||reg.providers.size()!=2)
+        return fail(error,"exactly two unambiguous diagnostic providers required");
+      providers=reg.providers;
+    }
+    std::vector<Binding> bindings;
+    for(const auto provider:providers) {
+      if(!verify(error))return false;
+      const auto pair=provider();
+      if(!verify(error))return false;
+      bindings.insert(bindings.end(),pair.begin(),pair.end());
+    }
+    Identification result;
+    if(!identify_entries(entries,bindings,result.receipts,error))return false;
+    for(const auto& entry:entries) {
+      const auto found=std::find_if(bindings.begin(),bindings.end(),[&](const Binding& b) {
+        return b.descriptor==entry.descriptor&&b.destroy==entry.destroy&&b.native_name==entry.native_name;
+      });
+      if(found==bindings.end())return fail(error,"exact diagnostic entry lost its binding");
+      result.entry_families.emplace_back(found->family);
+    }
+    if(!verify(error))return false; // Includes FINAL, after all projection work.
+    output=std::move(result);error.clear();return true;
+#if defined(__cpp_exceptions)
+  }catch(...) {
+    // The Native verifier itself brackets its callback, including exceptions.
+    try{(void)verify(error);}catch(...){}
+    output={};
+    return fail(error,"diagnostic provider or verifier threw");
+  }
+#endif
+}
 }

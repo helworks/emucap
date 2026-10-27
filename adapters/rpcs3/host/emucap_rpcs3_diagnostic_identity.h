@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <cstddef>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -53,4 +54,12 @@ void register_provider(Provider);
 // Output has both fixed families in canonical order, including absence.
 bool identify_entries(std::span<const Entry>,std::span<const Binding>,std::vector<Receipt>&,std::string&);
 bool identify(std::span<const Entry>,std::vector<Receipt>&,std::string&);
+struct Identification {
+  std::vector<Receipt> receipts;
+  std::vector<std::string> entry_families; // Same order/cardinality as input.
+};
+using Verify=std::function<bool(std::string&)>;
+// Caller supplies its actual retained cut, not a cached bool. Every provider
+// invocation and FINAL publication are bracketed; no provider runs after loss.
+bool identify_guarded(std::span<const Entry>,const Verify&,Identification&,std::string&);
 }
