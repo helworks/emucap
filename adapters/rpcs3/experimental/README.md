@@ -122,6 +122,25 @@ explains the address shift, without proving bytewise equivalence of all RAM or
 general functional equivalence. Canonical Root admission, complete writer
 coverage, kernel/device witnesses and public state support remain unavailable.
 
+The lifecycle producer now captures individual `save_lv2_tag` and
+`default_sys_fs_container` values under the retained FXO/IDM/Core cut. It reads
+both save flags and all three container fields, using the actual native mutex
+and pinned container references. The complete out-of-line PPU serializer entry
+also retains the operation frame before its first effects. Raw SPU stays
+unsupported because its pre-IDM counter/slot writers need a retained class
+lease; zero current values do not supply that proof.
+Two fresh Null SET_REFERENCE processes agree on all four complete checkpoint
+objects, also equal to the preceding identity build, with binary SHA256
+`4ae2540a5623ab7af28d443ae3104a48d85b1dcb9371cf582013e84dd0560cb8`.
+All eight trace errors are empty. Each Root diagnostic retains 196 entries and
+16 typed receipts, with the actual per-family values recorded separately.
+The 230-input/121-object provenance is
+`rpcs3-lifecycle-native-source-1/manifest.json`; parent verification includes
+`rpcs3-lifecycle-native-parent-baseline-verification.json` and
+`rpcs3-lifecycle-native-parent-values-verification.json` in the workspace evidence
+directory. These two field projections do not complete the kernel domain or
+enable canonical Root admission, global writer coverage or public state support.
+
 The private input sources are a separate, unwired experiment. Their owned Pad
 projection preserves metadata, seven actual pad backings, data/history, controls,
 Move/gyro fields and configuration-related state without normalization. It
