@@ -2,8 +2,8 @@
 
 These sources develop logical CPU scheduling and native observation against
 RPCS3 pin `2d103407f8715a4feff64012bd2d195878965822`. Public state support remains
-disabled. Complete PS3 witnesses, restore/replay and the Helengine menu are
-still open work.
+disabled. Complete PS3 witnesses and restore/replay are still open work.
+The observed Helengine menu and input sequence are described below.
 
 The validated clock profile uses static PPU decoding, the Null renderer and
 an empty RSX FIFO. It covers real PPU thread creation/atomics/sleep/join, native
@@ -78,6 +78,24 @@ are empty, and both processes stop normally at frame 34. Visual checks confirm
 selection changes, submenu entry and return. The input receipt is
 `rpcs3-rsx-menu-input-two-fresh-parent.json` in the workspace evidence directory.
 These observations do not establish all pad writer leases or full state/replay.
+
+The optional FXO lifecycle build adds `--fxo-lifetime` and opts in with
+`EMUCAP_RPCS3_FXO_LIFETIME=development-root-v1`. Versioned outer calls retain
+operation ownership through argument construction and destruction. Observation
+retains a physical reader before its first FXO access and checks it around
+the frozen verifier through final publication. Teardown revokes admission
+before aborts and semi-destructors; contended operations reject before mutation.
+Two fresh Null SET_REFERENCE processes agree at all four complete checkpoint
+objects, including every field from the earlier packet proof, with binary
+SHA256 `17033ed418624d731dd4dcf0c75c1f165ea385a8686ccc84d84d31e2c0dc38ce`.
+Both stop normally and all eight trace errors are empty. The 206-input,
+116-object provenance and receipt are preserved under
+`rpcs3-fxo-native-source-4/manifest.json` and
+`rpcs3-fxo-reference-real2-receipt.json` in the workspace evidence directory.
+The recipe enrolls 72 direct lifecycle sites; header emitters, aliases and
+callback closure are not yet certified. Complete hook coverage, global payload
+writer exclusion and canonical Root admission remain false. These lifecycle
+results do not provide the missing kernel/device replay witnesses.
 
 Each completed opcode is charged once. Terminal native unwind proceeds before
 actor retirement, and native workers deliver logical device events under an
