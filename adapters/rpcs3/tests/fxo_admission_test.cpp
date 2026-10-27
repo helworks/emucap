@@ -24,6 +24,16 @@ int main(int argc,char**) {
     check(a::classify(name).kind==a::Kind::projected&&a::admit(a::pin,census,proofs,7,error),"reviewed live native family requires its typed frozen capture receipt");
     check(!a::admit(a::pin,census,{},7,error),"known family alone cannot replace typed capture");
   }
+  // These exact typed families were captured in two fresh static-profile
+  // processes. Their names alone, or a partial aggregate, remain insufficient.
+  for(auto name:{"ppu_interpreter_rt","spu_interpreter_rt","spu_cache","named_thread<spu_llvm>","named_thread<cpu_prof>","named_thread<gdb_thread>","jit_core_allocator","(anonymous namespace)::jit_module_manager","spu_limits_t","disable_precomp_t"}) {
+    census={name};proofs={{name,7,22,true}};
+    check(a::classify(name).kind==a::Kind::projected&&a::admit(a::pin,census,proofs,7,error),"actual typed runtime family is eligible with its complete current receipt");
+    check(!a::admit(a::pin,census,{},7,error),"runtime family requires actual profile/birth/typed capture proof");
+    proofs[0].complete=false;check(!a::admit(a::pin,census,proofs,7,error),"partial runtime capture rejects");
+    proofs[0].complete=true;proofs[0].generation=6;check(!a::admit(a::pin,census,proofs,7,error),"stale runtime birth/capture receipt rejects");
+    proofs[0].generation=7;proofs[0].words=0;check(!a::admit(a::pin,census,proofs,7,error),"runtime placeholders reject");
+  }
   for(auto name:{"named_thread<watchdog_t>","vfs_manager","pad_info"}) {
     census={name};proofs={{name,7,22,true}};
     check(!a::admit(a::pin,census,proofs,7,error),"unreviewed native family cannot be blessed by a generic receipt");
@@ -34,8 +44,8 @@ int main(int argc,char**) {
   for(auto name:{"putllc16_statistics_t","rchcnt_statistics_t","reduced_statistics_t","named_thread<ppu_syscall_usage>","named_thread<perf_monitor>"}) {
     census={name};check(a::classify(name).kind==a::Kind::host_diagnostic&&a::admit(a::pin,census,{},7,error),"reviewed counters and logging workers have no guest consumers");
   }
-  census={"named_thread<cpu_prof>"};proofs={{census[0],7,22,true}};
-  check(!a::admit(a::pin,census,proofs,7,error),"profiler with retained CPU references stays blocked without immutable-from-start disabled proof");
+  census={"named_thread<cpu_prof>"};
+  check(!a::admit(a::pin,census,{},7,error),"profiler cannot be excluded as a diagnostic without actual disabled-from-birth typed proof");
   for(auto name:{"cellNetCtl.logged_t","nv4097.logged_t"}) {
     census={name};proofs={{name,7,4,true}};
     check(a::classify(name).kind==a::Kind::typed_diagnostic,"colliding local types require typed recognition");
