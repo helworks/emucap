@@ -3,7 +3,52 @@
 #include <iostream>
 namespace a=emucap_rpcs3::fxo_admission;
 namespace {unsigned checks=0;void check(bool ok,const char* what){++checks;if(!ok){std::cerr<<what<<'\n';std::exit(1);}}}
-int main(int argc,char**) {
+// These receipts are synthetic policy fixtures, NOT Native class/lifetime proof.
+int raw_policy_fixture() {
+  constexpr std::string_view family="raw_spu_cleanup";
+  constexpr uint64_t generation=7;
+  std::string error;
+  std::vector<std::string_view> census={family};
+  std::vector<a::Receipt> proofs={{family,generation,7,true}};
+  check(a::classify(family).kind==a::Kind::projected,"Raw class is conditionally eligible in inventory policy");
+  check(a::admit(a::pin,census,proofs,generation,error)&&error.empty(),"synthetic seven-word fixture passes shape policy ONLY; not Native proof");
+  for(uint64_t words:{1,6,8}) {
+    proofs={{family,generation,words,true}};
+    check(!a::admit(a::pin,census,proofs,generation,error)&&error.find("exactly seven words")!=error.npos,
+          "forged complete current-generation Raw receipt with 1/6/8 words rejects");
+  }
+  check(!a::admit(a::pin,census,{},generation,error),"Raw census name alone is not a receipt");
+  for(unsigned fault=0;fault<4;++fault) {
+    proofs={{family,generation,7,true}};
+    if(fault==0)proofs[0].complete=false;
+    if(fault==1)proofs[0].generation=generation-1;
+    if(fault==2)proofs[0].generation=0;
+    if(fault==3)proofs[0].words=0;
+    check(!a::admit(a::pin,census,proofs,generation,error),"incomplete/stale/zero Raw fixtures reject");
+  }
+  proofs={{family,generation,7,true},{family,generation,7,true}};
+  check(!a::admit(a::pin,census,proofs,generation,error),"duplicate Raw receipt rejects");
+  proofs.resize(1);census={family,family};
+  check(!a::admit(a::pin,census,proofs,generation,error),"duplicate initialized Raw census rejects");
+  census={family};
+  check(!a::admit("wrong-pin",census,proofs,generation,error),"Raw receipt cannot override wrong source pin");
+  check(!a::admit(a::pin,census,proofs,0,error),"Raw receipt cannot create a frozen generation");
+  for(auto name:{"raw_spu_cleanup ","Raw_spu_cleanup","raw_spu_cleanup::alias","logged_t","raw_spu_cleanup_new"}) {
+    census={name};proofs={{name,generation,7,true}};
+    check(a::classify(name).kind==a::Kind::unknown&&!a::admit(a::pin,census,proofs,generation,error),"alias/raw-name/unknown cannot impersonate exact Raw family");
+  }
+  unsigned unreviewed=0;
+  for(const auto& rule:a::catalog())if(rule.kind==a::Kind::unreviewed) {
+    ++unreviewed;census={family,rule.family};proofs={{family,generation,7,true},{rule.family,generation,7,true}};
+    check(!a::admit(a::pin,census,proofs,generation,error)&&error.find(std::string(rule.family)+": unreviewed initialized FXO")!=error.npos,
+          "Raw eligibility cannot bless any other unreviewed family with forged proof");
+  }
+  check(unreviewed==87,"exactly the other 87 families remain unreviewed");
+  std::cout<<"raw-policy-prototype: "<<checks<<" focused checks PASS; synthetic fixtures only, no Native capability\n";
+  return 0;
+}
+int main(int argc,char** argv) {
+  if(argc==2&&std::string_view(argv[1])=="--raw-policy")return raw_policy_fixture();
   if(argc>1){for(const auto& rule:a::catalog())std::cout<<rule.family<<'\n';return 0;}
   std::string error;
   std::vector<std::string_view> census={"ppu_linkage_info"};
@@ -15,7 +60,7 @@ int main(int argc,char**) {
   proofs[0].words=10;proofs[0].complete=false;check(!a::admit(a::pin,census,proofs,7,error),"incomplete proof rejects");
   proofs[0].complete=true;
   for(const auto& rule:a::catalog()) {
-    census={rule.family};proofs={{rule.family,7,11,true}};
+    census={rule.family};proofs={{rule.family,7,rule.family=="raw_spu_cleanup"?7u:11u,true}};
     const bool ok=a::admit(a::pin,census,proofs,7,error);
     check(ok==(rule.kind==a::Kind::projected||rule.kind==a::Kind::host_diagnostic||rule.kind==a::Kind::typed_diagnostic),"every exact catalog rule obeys closed policy");
   }

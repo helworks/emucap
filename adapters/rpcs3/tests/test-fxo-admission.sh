@@ -8,6 +8,7 @@ test -f "$HERE/../host/emucap_rpcs3_fxo_admission.h" || { echo 'RED: FXO admissi
 "${CXX:-clang++}" --version
 "${CXX:-clang++}" -std=c++20 -Wall -Wextra -Werror -I"$HERE/../host" "$HERE/fxo_admission_test.cpp" -o "$OUT/test"
 "$OUT/test"
+"$OUT/test" --raw-policy
 python3 - "$HERE" "$OUT/test" <<'PY'
 from pathlib import Path
 import collections,json,subprocess,sys

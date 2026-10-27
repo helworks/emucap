@@ -161,7 +161,7 @@ inline constexpr std::array<Rule,197> rules={{
   {"progress_dialog_workaround",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"prx_names_table",Kind::projected,"PRX-names","experimental/apply-dispatch-hooks.py; full strings and resolved lookup entries"},
   {"putllc16_statistics_t",Kind::host_diagnostic,"diagnostic","Emu/Cell/SPUCommonRecompiler.cpp:5073-5083,5570-5612,8790-8791; counters feed logs only"},
-  {"raw_spu_cleanup",Kind::unreviewed,"unassigned","native census only; no admission proof"},
+  {"raw_spu_cleanup",Kind::projected,"RawNoActors","experimental/raw_spu_lease.cpp; NativeRoot retained same-capture class lease, NoRestore, no Raw/isolated actors and all six actual zero globals"},
   {"rchcnt_statistics_t",Kind::host_diagnostic,"diagnostic","Emu/Cell/SPUCommonRecompiler.cpp:5073-5087,5627-5669; counters feed logs only"},
   {"rec_info",Kind::unreviewed,"unassigned","native census only; no admission proof"},
   {"reduced_statistics_t",Kind::host_diagnostic,"diagnostic","Emu/Cell/SPUCommonRecompiler.cpp:5073-5092,5677-5724,8817-8890; counters feed logs only"},
@@ -226,6 +226,11 @@ struct Receipt {std::string_view family;uint64_t generation;uint64_t words;bool 
 // must be supplied by the real typed backend AFTER successful complete logical
 // capture, with the same held frozen generation. It is not established by a
 // nonzero hash, this classifier, a diagnostic name, or an idle-thread count.
+// Raw eligibility is ONLY the trusted NativeRoot producer's NoRaw/NoRestore
+// class: same generation/serial, FXO Reader/IDM cut and local class mutex remain
+// held through publication/FINAL. Its seven words are presence plus SIX actual
+// globals. Receipt checks shape/generation, carries no transferable capability,
+// and cannot establish those Native conditions or support active Raw SPUs.
 // Only reviewed projection/typed-diagnostic families accept receipts. The latter
 // require successful exact native descriptor recognition, never a raw name.
 // Guest-state gaps,
@@ -252,6 +257,8 @@ inline bool admit(std::string_view source_pin,std::span<const std::string_view> 
       const auto it=proofs.find(name);
       if(it==proofs.end()||!it->second->complete||it->second->generation!=generation||!it->second->words)
         reason="missing/incomplete/stale typed FXO projection";
+      else if(name=="raw_spu_cleanup"&&it->second->words!=7)
+        reason="Raw typed FXO projection requires exactly seven words";
     }
     else if(rule.kind!=Kind::host_diagnostic) reason="unsupported FXO admission category";
     if(!reason.empty()) {
