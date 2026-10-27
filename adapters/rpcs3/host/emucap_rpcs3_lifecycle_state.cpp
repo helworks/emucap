@@ -13,7 +13,7 @@
 namespace emucap_rpcs3::lifecycle_state {
 namespace {
 constexpr std::array<std::string_view,3> names={"save_lv2_tag","raw_spu_cleanup","default_sys_fs_container"};
-struct Registry {std::mutex mutex;std::vector<Provider> providers;};
+struct Registry {std::mutex mutex;std::vector<Provider> providers;bool ambiguous=false;};
 Registry& registry(){static Registry value;return value;}
 struct Identity {const void* descriptor;Destroy destroy;};
 struct NativeFamily {Reader read=nullptr;std::vector<Identity> identities;};
@@ -88,7 +88,43 @@ bool capture_verified(std::span<const Entry> entries,const Families& families,co
 
 void register_provider(Provider provider) {
   auto& reg=registry();std::lock_guard lock(reg.mutex);
-  if(std::find(reg.providers.begin(),reg.providers.end(),provider)==reg.providers.end())reg.providers.push_back(provider);
+  if(!provider||std::find(reg.providers.begin(),reg.providers.end(),provider)!=reg.providers.end())
+    reg.ambiguous=true;
+  else reg.providers.push_back(provider);
+}
+bool capture_individual(const Origin& origin,std::span<const ContainerRef> refs,const VerifyCut& held,
+                        const VerifyDependencies& dependencies,Individual& output,std::string& error) {
+  output={};
+  if(!held){error="individual lifecycle actual cut verifier missing";return false;}
+#if defined(__cpp_exceptions)
+  try {
+#endif
+    if(!held(origin,error))return false;
+    std::vector<Provider> providers;
+    {auto& reg=registry();std::lock_guard lock(reg.mutex);
+      if(reg.ambiguous||reg.providers.size()!=3) {
+        error="three unambiguous compiled lifecycle providers required";return false;
+      }
+      providers=reg.providers;
+    }
+    std::vector<Binding> exact;
+    if(!collect_individual_providers(providers,origin,held,exact,error))return false;
+    std::vector<Entry> entries;
+    if(!held(origin,error))return false;
+    if(g_fxo->is_init())for(const auto& entry:*g_fxo) {
+      const bool selected=std::any_of(exact.begin(),exact.end(),[&](const auto& b) {
+        return b.native_name==entry.first.name||b.descriptor==std::addressof(entry.first);
+      });
+      if(selected)entries.push_back({entry.first.name,std::addressof(entry.first),entry.first.destroy,entry.second});
+    }
+    if(!held(origin,error))return false;
+    return project_individual(entries,exact,origin,refs,held,dependencies,output,error);
+#if defined(__cpp_exceptions)
+  }catch(...) {
+    try{(void)held(origin,error);}catch(...){}
+    output={};error="individual lifecycle Native census/provider threw";return false;
+  }
+#endif
 }
 bool capture_entries(std::span<const Entry> entries,const FrozenBoundary& b,std::span<const ContainerRef> refs,
                      const VerifyDependencies& verify,State& output,std::string& error) {

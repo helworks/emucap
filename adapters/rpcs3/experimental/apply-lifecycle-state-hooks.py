@@ -9,6 +9,9 @@ import argparse
 import hashlib
 import json
 import subprocess
+import importlib.util
+import sys
+sys.dont_write_bytecode=True
 
 PIN = '2d103407f8715a4feff64012bd2d195878965822'
 SAVE_DEFINITION = '''struct save_lv2_tag
@@ -76,6 +79,8 @@ def body(native):
 // EMUCAP_LIFECYCLE_{native}_BEGIN
 #include "Emu/IdManager.h"
 #include "emucap_rpcs3_lifecycle_state.h"
+{('#include "native_fxo_lifetime.h"' if native == 'save_lv2_tag' else '')}
+{('namespace emucap_rpcs3::lifecycle_state { bool native_save_entry_gate_enabled_v1() { return native_fxo_lifetime::enabled(); } }' if native == 'save_lv2_tag' else '')}
 namespace {{
 using namespace emucap_rpcs3::lifecycle_state;
 {reader}
@@ -95,6 +100,23 @@ using namespace emucap_rpcs3::lifecycle_state;
 '''
 
 
+def serializer_frame(text,newline,already=False):
+    spec=importlib.util.spec_from_file_location('lifecycle_fxo_outer',
+        Path(__file__).with_name('apply-fxo-lifetime-hooks.py'))
+    hooks=importlib.util.module_from_spec(spec);spec.loader.exec_module(hooks)
+    marker='// EMUCAP_FXO_OUTER_ROOT_V1:ppu_thread::save.lifecycle_tag_v1'
+    if already and text.count(marker)!=1:
+        raise SystemExit('lifecycle serializer entry gate missing/drifted')
+    result,_=hooks.wrap_outer_root(text,
+        'void ppu_thread::save(utils::serial& ar)'+newline+'{'+newline,
+        'ppu_thread::save.lifecycle_tag_v1')
+    include='#include "native_fxo_lifetime.h"'+newline
+    anchor='#include "stdafx.h"'+newline
+    if result.count(anchor)!=1:raise SystemExit('missing PPU serializer include seam')
+    if not already:result=result.replace(anchor,anchor+include,1)
+    return result
+
+
 def patch(text,native,definition):
     newline = '\r\n' if '\r\n' in text else '\n'
     suffix = body(native).replace('\n',newline)
@@ -102,10 +124,13 @@ def patch(text,native,definition):
         raise SystemExit('unsupported/missing/ambiguous exact lifecycle type: '+native)
     marker = 'EMUCAP_LIFECYCLE_'+native+'_'
     if text.count(suffix)==1 and text.count(marker)==2:
-        return text
+        return serializer_frame(text,newline,True) if native=='save_lv2_tag' else text
     if marker in text:
         raise SystemExit('conflicting lifecycle observer: '+native)
-    return text+suffix
+    result=text+suffix
+    if native=='save_lv2_tag':
+        result=serializer_frame(result,newline)
+    return result
 
 
 def apply(source,destination):

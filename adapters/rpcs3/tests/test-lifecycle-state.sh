@@ -8,6 +8,7 @@ python3 - "$HERE" "$OUT" <<'PY'
 from pathlib import Path
 import hashlib,importlib.util,re,shlex,subprocess,sys
 here,out=map(Path,sys.argv[1:]);adapter=here.parent;source=adapter/'work/rpcs3';build=source/'build-emucap'
+sys.path.insert(0,str(adapter/'experimental'))
 paths=[source/'rpcs3/Emu/Cell/PPUThread.cpp',source/'rpcs3/Emu/Cell/SPUThread.cpp',source/'rpcs3/Emu/Cell/lv2/sys_fs.cpp',
        source/'rpcs3/Emu/Cell/lv2/sys_fs.h',source/'rpcs3/Emu/Cell/lv2/sys_memory.cpp',source/'rpcs3/Emu/Cell/lv2/sys_memory.h',
        source/'rpcs3/Emu/Cell/SPUThread.h',source/'rpcs3/util/fixed_typemap.hpp',source/'rpcs3/stdafx.h',
@@ -26,7 +27,28 @@ for relative,_,_ in module.SPECS:
 subprocess.run(['python3',str(recipe),str(source),str(overlay)],check=True)
 for relative,native,definition in module.SPECS:
     target=overlay/relative
-    assert target.read_bytes().startswith(prior[relative]),'prior native body/registrar lost'
+    composed=target.read_bytes().decode()
+    if native=='save_lv2_tag':
+        # A versioned serializer frame now precedes the unchanged Native body.
+        # Recover exactly the old method/include before checking all other
+        # prior bytes, including previous foreign EOF observers.
+        spec2=importlib.util.spec_from_file_location('fxo_outer',adapter/'experimental/apply-fxo-lifetime-hooks.py')
+        outer=importlib.util.module_from_spec(spec2);spec2.loader.exec_module(outer)
+        newline='\r\n' if b'\r\n' in prior[relative] else '\n'
+        signature='void ppu_thread::save(utils::serial& ar)'+newline+'{'+newline
+        def span(text):
+            code=outer.code_only(text);start=code.index(signature);begin=start+len(signature);depth=1;end=begin
+            while depth:
+                depth+=(code[end]=='{')-(code[end]=='}');end+=1
+            return start,end
+        before_text=prior[relative].decode();old_start,old_end=span(before_text);new_start,new_end=span(composed)
+        _,old_info=outer.wrap_outer_root(before_text,signature,'ppu_thread::save.lifecycle_tag_v1')
+        _,new_info=outer.wrap_outer_root(composed,signature,'ppu_thread::save.lifecycle_tag_v1')
+        assert old_info['body_sha256']==new_info['body_sha256'],'serializer body changed'
+        composed=composed[:new_start]+before_text[old_start:old_end]+composed[new_end:]
+        composed=composed.replace('#include \"stdafx.h\"'+newline+'#include \"native_fxo_lifetime.h\"'+newline,
+                                  '#include \"stdafx.h\"'+newline,1)
+    assert composed.encode().startswith(prior[relative]),'prior native body/registrar lost'
     target.write_bytes(target.read_bytes()+b'\n// preserve subsequent EOF observer too\n')
     if definition:
         changed=prior[relative].decode().replace(definition,definition.replace('\n{','\n{\n\tu64 unknown_guest_field;',1))
@@ -44,7 +66,7 @@ def flags_for(relative):
     target='build rpcs3/Emu/CMakeFiles/rpcs3_emu.dir/'+relative.removeprefix('Emu/')+'.o: '
     assert ninja.count(target)==1,target
     settings=dict(re.findall(r'^  (DEFINES|FLAGS|INCLUDES) = (.*)$',ninja.split(target,1)[1].split('\n\n',1)[0],re.M));assert len(settings)==3
-    flags=['-I'+str(overlay),'-I'+str(adapter/'host'),'-I'+str((source/'rpcs3'/relative).parent)]
+    flags=['-I'+str(overlay),'-I'+str(adapter/'host'),'-I'+str(adapter/'experimental'),'-I'+str((source/'rpcs3'/relative).parent)]
     for key in ('DEFINES','FLAGS','INCLUDES'):flags+=shlex.split(settings[key])
     return flags+['-O1','-UNDEBUG','-fno-lto','-ffunction-sections','-fdata-sections']
 def native_definition(relative,name):
