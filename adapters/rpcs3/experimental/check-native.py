@@ -19,14 +19,20 @@ identity_sdk = '--identity-sdk' in sys.argv
 lifecycle_sdk = '--lifecycle-sdk' in sys.argv
 private_input_sdk = '--private-input-sdk' in sys.argv
 private_input = '--private-input' in sys.argv
+raw_spu = '--raw-spu-lease' in sys.argv
+raw_spu_sdk = '--raw-spu-sdk' in sys.argv
+record_build = private_input or raw_spu
 private_evidence = (Path(sys.argv[sys.argv.index('--private-input-evidence')+1])
                     if '--private-input-evidence' in sys.argv else None)
+if '--raw-spu-evidence' in sys.argv:
+    assert private_evidence is None, 'one evidence directory per compilation'
+    private_evidence=Path(sys.argv[sys.argv.index('--raw-spu-evidence')+1])
 if private_evidence:private_evidence.mkdir(parents=True,exist_ok=False)
 private_records=[]
 runtime_marker='emucap-private-input-before-backup-v1'
-syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk
+syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk
 assert not syntax_sdk or '--link' not in sys.argv, 'SDK mode cannot link/run Native'
-if not syntax_sdk and not private_input:
+if not syntax_sdk and not record_build:
     for test in ('scheduler','boundary','dispatch','scheduler-device','scheduler-delegate'):
         subprocess.run(['bash',str(adapter/f'tests/test-{test}.sh')],check=True)
 cache = adapter / 'work/scheduler/objects'
@@ -43,11 +49,20 @@ assert not rsx_turns or hle_commands, 'RSX turns require the private HLE/static 
 assert not fxo_lifetime or rsx_turns, 'FXO lifecycle testing requires the private static/HLE/RSX profile'
 assert not private_input or (fxo_lifetime and own_fields), 'private input requires the existing full static/HLE/RSX/FXO diagnostic selection'
 assert not private_input_sdk or private_input, 'private input SDK requires its actual source overlay'
+assert not raw_spu or (fxo_lifetime and own_fields), 'Raw class capture requires the retained static/HLE/RSX/FXO selection'
+assert not raw_spu_sdk or raw_spu, 'Raw SDK requires actual Raw source selection'
 def digest(path):
     key = str(path)
     if key not in header_hashes:
         header_hashes[key] = hashlib.sha256(path.read_bytes()).hexdigest()
     return header_hashes[key]
+def select_raw_endpoint(rows,symbol):
+    namespace='_ZN12emucap_rpcs313raw_spu_lease'+('' if symbol=='try_hold_raw_class' else '6detail')
+    prefix=namespace+str(len(symbol))+symbol+'E'
+    matches=[fields for line in rows if len(fields:=line.split())>=3 and
+             fields[-2]=='T' and fields[-1].startswith(prefix)]
+    assert len(matches)==1,('Raw endpoint lacks one exact strong namespace definition',symbol,matches)
+    return matches[0]
 with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     overlay = Path(tmp)
     spec = importlib.util.spec_from_file_location('native_hooks', adapter / 'experimental/apply-native-hooks.py')
@@ -191,6 +206,12 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                         str(native_sdk),str(overlay)],check=True)
         fxo_manifest=json.loads((overlay/'fxo-lifetime-manifest.json').read_text())
         assert not fxo_manifest['complete_hook_coverage'], 'lifecycle diagnostics cannot invent provider coverage'
+    raw_manifest=None
+    if raw_spu:
+        shutil.copy2(adapter/'experimental/raw_spu_lease.h',headers/'raw_spu_lease.h')
+        subprocess.run(['python3',str(adapter/'experimental/apply-raw-spu-lease-hooks.py'),
+                        str(native_sdk),str(overlay/'rpcs3')],check=True)
+        raw_manifest=json.loads((overlay/'rpcs3/raw-spu-lease-manifest.json').read_text())
     input_manifest=None
     if private_input:
         subprocess.run(['python3',str(adapter/'experimental/apply-native-input-hooks.py'),
@@ -216,6 +237,14 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         pairs.append((Path(unit['overlay']),'/'+str(Path(unit['original']).relative_to((native_sdk / 'rpcs3')))))
     pairs += [(adapter / 'experimental/native_fxo_lifetime.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/fxo_lifecycle_gate.cpp', '/emucap/emucap_rpcs3.cpp')]
+    if raw_spu:
+        pairs.append((adapter/'experimental/raw_spu_lease.cpp','/emucap/emucap_rpcs3.cpp'))
+        for unit in raw_manifest['units']:
+            effective=Path(unit['overlay']);relative=str(effective.relative_to(overlay))
+            pairs.append((effective,'/'+relative))
+            if private_evidence:
+                destination=private_evidence/'generated'/relative;destination.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(effective,destination)
     input_roots=[]
     if private_input:
         pairs += [(adapter/'experimental'/name,'/emucap/emucap_rpcs3.cpp')
@@ -306,7 +335,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # Fingerprint every generated header and its overlay generator. No runtime
     # path enters the signature, so temporary directory names do not force rebuild.
     generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp', '.inl', '.inc', '.glsl')}
-    if private_input and private_evidence:
+    if record_build and private_evidence:
         # Preserve every effective physical header before TemporaryDirectory
         # cleanup, including friends emitted by earlier recipes and aliases.
         for relative,expected in generated.items():
@@ -317,7 +346,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # Adding the optional, uniquely named out-of-line sidecar header cannot
     # affect unrelated include resolution. Its actual users remain dependency
     # hashed; preserve the existing cache key for TUs which never include it.
-    stable_names=[p for p in generated if Path(p).suffix in ('.h','.hpp') and not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h','/native_root.h','/native_fxo_lifetime.h'))]
+    stable_names=[p for p in generated if Path(p).suffix in ('.h','.hpp') and not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h','/native_root.h','/native_fxo_lifetime.h','/raw_spu_lease.h'))]
     overlay_signature = b'native-overlay-v4-private-quote-first' + json.dumps(sorted(stable_names)).encode()
     # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
     # its final composed source once, never duplicate the same object at link.
@@ -334,7 +363,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     objects = []
     sdk_checked=[]
     for index, (source, suffix) in enumerate(pairs):
-        sdk_names=({'native_input_profile.cpp','private_input_config_v1.cpp','emucap_rpcs3_pad_state.cpp',
+        sdk_names=({'native_observe.cpp','native_root.cpp','native_lifecycle.cpp','raw_spu_lease.cpp',
+                    'sys_spu.cpp','RawSPUThread.cpp'} if raw_spu_sdk else
+                  {'native_input_profile.cpp','private_input_config_v1.cpp','emucap_rpcs3_pad_state.cpp',
                     *(Path(p).name for p in input_roots)} if private_input_sdk else
                   {'native_observe.cpp','native_root.cpp','emucap_rpcs3_diagnostic_identity.cpp',
                     'cellNetCtl.cpp','nv4097.cpp'} if identity_sdk else
@@ -351,8 +382,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         own_flag = own_fields and source.name == 'native_observe.cpp'
         fxo_flag = fxo_lifetime and source.name == 'native_fxo_lifetime.cpp'
         input_flag = private_input and source.name == 'native_input_profile.cpp'
+        raw_flag = raw_spu and source.name in ('native_observe.cpp','native_lifecycle.cpp','native_root.cpp')
         signature = hashlib.sha256(entry['command'].encode() + source.read_bytes() +
-                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'') + (b'fxo-hooks' if fxo_flag else b'') + (b'private-input' if input_flag else b'')).hexdigest()
+                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'') + (b'fxo-hooks' if fxo_flag else b'') + (b'private-input' if input_flag else b'') + (b'raw-class-lease-v1' if raw_flag else b'')).hexdigest()
         reuse = False
         if output.exists() and metadata.exists():
             old = json.loads(metadata.read_text())
@@ -360,7 +392,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             reuse = reuse and all(generated.get(p) == h for p, h in old.get('overlay_headers', {}).items())
         if reuse and not syntax_sdk:
             print('reuse isolated', source.name, flush=True)
-            if private_input:private_records.append({'source':str(source.relative_to(overlay)) if source.is_relative_to(overlay) else str(source.relative_to(root)),
+            if record_build:private_records.append({'source':str(source.relative_to(overlay)) if source.is_relative_to(overlay) else str(source.relative_to(root)),
                 'source_sha256':digest(source),'object':str(output),'object_sha256':digest(output),'reused':True,
                 'signature':signature,'command':entry['command'],'metadata':json.loads(metadata.read_text())})
             objects.append(str(output))
@@ -391,10 +423,11 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         if own_flag: args.insert(1, '-DEMUCAP_RPCS3_OWN_FIELDS=1')
         if fxo_flag: args.insert(1, '-DEMUCAP_RPCS3_FXO_LIFETIME_HOOKS=1')
         if input_flag: args.insert(1, '-DEMUCAP_RPCS3_PRIVATE_INPUT=1')
+        if raw_flag: args.insert(1, '-DEMUCAP_RPCS3_RAW_SPU_LEASE=1')
         if syntax_sdk: args[1:1]=['-fsyntax-only','-O0','-fno-lto']
         print('SDK syntax' if syntax_sdk else 'compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
-        if private_input:private_records.append({'source':str(source.relative_to(overlay)) if source.is_relative_to(overlay) else str(source.relative_to(root)),
+        if record_build:private_records.append({'source':str(source.relative_to(overlay)) if source.is_relative_to(overlay) else str(source.relative_to(root)),
             'source_sha256':digest(source),'object':str(output),'reused':False,'signature':signature,
             'command':[word.replace(str(overlay),'$PRIVATE_OVERLAY') for word in args]})
         if syntax_sdk:
@@ -418,6 +451,19 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         metadata.write_text(json.dumps({'signature': signature, 'headers': headers_used, 'overlay_headers': overlays_used}))
         objects.append(str(output))
     if '--link' in sys.argv:
+        raw_object_symbols=[]
+        nm=shutil.which('llvm-nm-21') or shutil.which('llvm-nm')
+        if raw_spu:
+            expected={'raw_spu_lease.cpp':'try_hold_raw_class','sys_spu.cpp':'try_lock_limits_v1',
+                      'RawSPUThread.cpp':'loader_entries_enrolled_v1'}
+            for unit,symbol in expected.items():
+                records=[r for r in private_records if Path(r['source']).name==unit]
+                assert len(records)==1,('missing/duplicate actual Raw defining TU',unit)
+                record=records[0];rows=subprocess.check_output([nm,'--defined-only',record['object']],text=True).splitlines()
+                selected=select_raw_endpoint(rows,symbol)
+                raw_object_symbols.append({'unit':unit,'object':record['object'],
+                    'object_sha256':hashlib.sha256(Path(record['object']).read_bytes()).hexdigest(),
+                    'symbol':selected[-1],'kind':'T'})
         text = (build / 'build.ninja').read_text()
         start = text.index('build bin/rpcs3:')
         block = text[start:text.index('\n\n', start)]
@@ -445,12 +491,24 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         lto_cache.mkdir(exist_ok=True)
         link += ['-Wl,--thinlto-jobs=2', '-Wl,--thinlto-cache-dir=' + str(lto_cache),
                  '-Wl,--thinlto-cache-policy=cache_size_bytes=1073741824:prune_interval=1200s']
+        # Retain the actual out-of-line definitions after ThinLTO. The same
+        # symbols were checked strong in each of the THREE selected objects.
+        link += ['-Wl,-u,'+item['symbol'] for item in raw_object_symbols]
         link += objects + main_objects + ['-o', str(binary)]
         link += shlex.split(variables.get('LINK_PATH', '')) + shlex.split(variables['LINK_LIBRARIES'])
         assert not any('--whole-archive' in arg for arg in link), 'override objects require ordinary archive extraction'
         print('link isolated scheduler executable', binary, flush=True)
         subprocess.run(link, cwd=build, check=True)
         print('linked', binary, flush=True)
+        if raw_spu:
+            rows=subprocess.check_output([nm,'--defined-only',str(binary)],text=True).splitlines()
+            for item in raw_object_symbols:
+                matches=[line for line in rows if line.split()[-1]==item['symbol']]
+                assert len(matches)==1 and matches[0].split()[-2]=='T',('Raw endpoint missing/weak in executable',item)
+            if private_evidence:
+                (private_evidence/'raw-object-symbols.json').write_text(json.dumps(raw_object_symbols,indent=2)+'\n')
+                (private_evidence/'link-command.json').write_text(json.dumps(link,indent=2)+'\n')
+                shutil.copy2(binary,private_evidence/'rpcs3')
         if private_input:
             symbols=subprocess.check_output([shutil.which('llvm-nm-21') or shutil.which('llvm-nm'),'--defined-only',str(binary)],text=True)
             assert any(line.split()[-1]=='emucap_private_input_abi_v1' for line in symbols.splitlines()),'missing actual Native private input ABI definition'
@@ -511,12 +569,20 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 {'passed': True, 'tags': vblank_tags, 'executable_sha256': first['executable_sha256'],
                  'events': first['vblank_events'], 'clock': first['vblank_logical_rate']}, indent=2))
             print('actual native RSX VBlank 60Hz events/driver timestamps identical across fresh processes', flush=True)
-if private_input and private_evidence:
-    source_inputs={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in [Path(__file__),adapter/'experimental/native_input_profile.h',adapter/'experimental/native_input_profile.cpp',
+if record_build and private_evidence:
+    selected_sources=([Path(__file__),adapter/'experimental/native_input_profile.h',adapter/'experimental/native_input_profile.cpp',
                   adapter/'experimental/private_input_config_v1.h',adapter/'experimental/private_input_config_v1.cpp',
-                  adapter/'experimental/apply-native-input-hooks.py',adapter/'host/emucap_rpcs3_pad_state.h',adapter/'host/emucap_rpcs3_pad_state.cpp']}
-    receipt={'schema':1,'private_input':True,'runtime_abi':runtime_marker,'sdk_only':syntax_sdk,
+                  adapter/'experimental/apply-native-input-hooks.py',adapter/'host/emucap_rpcs3_pad_state.h',adapter/'host/emucap_rpcs3_pad_state.cpp'] if private_input else [])
+    if raw_spu:
+        selected_sources += [Path(__file__),*(adapter/'experimental'/p for p in (
+            'native_root.h','native_root.cpp','native_observe.h','native_observe.cpp',
+            'native_lifecycle.h','native_lifecycle.cpp','raw_spu_lease.h','raw_spu_lease.cpp',
+            'apply-raw-spu-lease-hooks.py','native_fxo_lifetime.h','native_fxo_lifetime.cpp',
+            'fxo_lifecycle_gate.h','fxo_lifecycle_gate.cpp')),
+            adapter/'host/emucap_rpcs3_lifecycle_state.h',adapter/'host/emucap_rpcs3_lifecycle_state.cpp']
+    source_inputs={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in selected_sources}
+    receipt={'schema':1,'private_input':private_input,'raw_spu_lease':raw_spu,'runtime_abi':runtime_marker if private_input else 'raw-spu-class-lease-v1','sdk_only':syntax_sdk,
              'admission_supported':False,'source_sha256':source_inputs,'generated_sha256':generated,
              'native_callers':input_roots,'compiler_records':private_records}
     for relative,expected in source_inputs.items():
@@ -537,8 +603,13 @@ if private_input and private_evidence:
     if '--link' in sys.argv:
         binding={key:receipt[key] for key in ('schema','private_input','runtime_abi','sdk_only','admission_supported','binary_sha256','source_sha256')}
         binding['compiler_input_manifest_sha256']=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-        binding['abi_symbol_sha256']=hashlib.sha256((private_evidence/'private-input-abi-symbol.txt').read_bytes()).hexdigest()
-        (private_evidence/'private-input-native-binding.json').write_text(json.dumps(binding,sort_keys=True,indent=2)+'\n')
+        if raw_spu:
+            binding['raw_spu_lease']=True
+            binding['raw_object_symbols_sha256']=hashlib.sha256((private_evidence/'raw-object-symbols.json').read_bytes()).hexdigest()
+            (private_evidence/'raw-spu-native-binding.json').write_text(json.dumps(binding,sort_keys=True,indent=2)+'\n')
+        else:
+            binding['abi_symbol_sha256']=hashlib.sha256((private_evidence/'private-input-abi-symbol.txt').read_bytes()).hexdigest()
+            (private_evidence/'private-input-native-binding.json').write_text(json.dumps(binding,sort_keys=True,indent=2)+'\n')
 if syntax_sdk:
     assert set(sdk_checked)==sdk_names
     print('projection SDK syntax PASS:',','.join(sdk_checked),
