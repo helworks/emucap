@@ -73,7 +73,6 @@ int main() {
     for(size_t domain=0;domain<complete.domains.size();++domain) {
         const Position target{30,1,30};
         Snapshot boundary{0,{{11,22,33,44}},{},target};
-        const auto boundary_bytes=encode(boundary);
         auto missing=complete;
         missing.domains[domain].reset();
         ReplaySession live;
@@ -81,25 +80,34 @@ int main() {
         assert(!live.save(0,target,missing,sentinel,error));
         assert((sentinel==std::vector<uint8_t>{8,9}));
         assert(error==std::string("RPC replay witness unavailable: ")+domain_names[domain]);
-        for(bool absent:{false,true}) {
+        for(bool absent:{false,true}) for(bool pending_write:{false,true}) {
+            auto restore_boundary=boundary;
+            if(pending_write)
+                restore_boundary.events.push_back({0,1,0,0x10000,{17},target});
             ReplaySession rejected;
-            assert(rejected.begin(boundary_bytes,0,error));
+            assert(rejected.begin(encode(restore_boundary),0,error));
             unsigned writes=0,reads=0;
-            auto no_events=[&](const Event&,std::string&) { ++writes; return true; };
+            unsigned guest_byte=0;
+            auto apply_write=[&](const Event& event,std::string&) {
+                assert(event.kind==1&&event.address==0x10000&&event.data==std::vector<uint8_t>{17});
+                ++writes;guest_byte+=event.data[0];return true;
+            };
             auto wrong_domain=[&](ObservedWitness& out,std::string&) {
                 ++reads;out=complete;
                 if(absent)out.domains[domain].reset();
                 else out.domains[domain]=*complete.domains[domain]+1;
                 return true;
             };
-            assert(rejected.checkpoint(0,target,no_events,wrong_domain,error)==Result::failed);
-            assert(rejected.replaying()&&writes==0&&reads==1);
+            assert(rejected.checkpoint(0,target,apply_write,wrong_domain,error)==Result::failed);
+            assert(rejected.replaying()&&writes==unsigned(pending_write)&&reads==1);
+            assert(guest_byte==(pending_write?17u:0u));
             const auto failure_reason=error;
             assert(failure_reason==(absent ? std::string("RPC replay witness unavailable: ")+domain_names[domain]
                                           : "RPC replay four-domain witness mismatch"));
             auto corrected=[&](ObservedWitness& out,std::string&) {++reads;out=complete;return true;};
-            assert(rejected.checkpoint(0,target,no_events,corrected,error)==Result::failed);
-            assert(error==failure_reason&&writes==0&&reads==1);
+            assert(rejected.checkpoint(0,target,apply_write,corrected,error)==Result::failed);
+            assert(error==failure_reason&&writes==unsigned(pending_write)&&reads==1);
+            assert(guest_byte==(pending_write?17u:0u));
             assert(!rejected.record({0,0,0,0,{},target},error));
             assert(!rejected.save(0,target,complete,sentinel,error));
             assert((sentinel==std::vector<uint8_t>{8,9}));
