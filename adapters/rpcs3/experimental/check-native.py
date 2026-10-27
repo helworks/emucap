@@ -22,6 +22,7 @@ subprocess.run(['bash', str(adapter / 'tests/test-scheduler-delegate.sh')], chec
 cache = adapter / 'work/scheduler/objects'
 cache.mkdir(parents=True, exist_ok=True)
 header_hashes = {}
+static_profile = '--static-profile' in sys.argv
 def digest(path):
     key = str(path)
     if key not in header_hashes:
@@ -109,6 +110,28 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         subprocess.run(['python3', str(adapter / 'experimental/apply-scheduler-trace-hooks.py'), str(overlay)], check=True)
     hooks.apply(overlay)
     subprocess.run(['python3', str(adapter / 'experimental/apply-dispatch-hooks.py'), str(overlay)], check=True)
+    if static_profile:
+        # SPU's pinned Thread.h shape checker runs before the additive debug
+        # friends. All recipes preserve the existing native/poll/foreign bodies.
+        # Its standalone SDK overlay flattens rpcs3/; merge its three validated
+        # files into our whole-native tree without replacing any prior edits.
+        idle_overlay=overlay/'spu-idle-source'
+        subprocess.run(['python3',str(adapter/'experimental/apply-spu-compiler-idle-hooks.py'),
+                        str(adapter/'work/rpcs3'),str(idle_overlay)],check=True)
+        idle_manifest=json.loads((idle_overlay/'spu-compiler-idle-manifest.json').read_text())
+        for item in idle_manifest['files']:
+            original=Path(item['original']);destination=overlay/original.relative_to(adapter/'work/rpcs3')
+            if destination.exists() and destination.read_bytes()!=original.read_bytes():
+                raise RuntimeError('SPU idle overlay would replace a previous native edit: '+str(destination))
+            destination.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(item['overlay'],destination)
+        shutil.rmtree(idle_overlay)
+        for helper, destination in (
+            ('debug-workers-idle',overlay/'rpcs3'),
+            ('ppu-interpreter-state',overlay),('spu-interpreter-state',overlay),
+            ('jit-idle',overlay),('cpu-limits',overlay/'rpcs3'),('static-profile',overlay)):
+            subprocess.run(['python3',str(adapter/f'experimental/apply-{helper}-hooks.py'),
+                            str(adapter/'work/rpcs3'),str(destination)],check=True)
+        subprocess.run(['python3',str(adapter/'experimental/apply-static-worker-hooks.py'),str(overlay)],check=True)
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -135,6 +158,12 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         pairs.append((Path(unit['overlay']), '/' + str(original.relative_to(adapter / 'work/rpcs3/rpcs3'))))
     pairs += [(adapter / 'host/emucap_rpcs3_device.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(root / 'emucap/adapters/_common/emucap_producer.cpp', '/emucap/emucap_producer.cpp')]
+    if static_profile:
+        pairs += [(adapter/'experimental'/name,'/emucap/emucap_rpcs3.cpp') for name in ('native_profile.cpp','native_runtime.cpp')]
+        for name in ('PPUInterpreter.cpp','SPUInterpreter.cpp','SPUCommonRecompiler.cpp','GDB.cpp'):
+            unit=next(overlay.rglob(name));pairs.append((unit,'/'+str(unit.relative_to(overlay/'rpcs3'))))
+        for name in ('ppu_interpreter_state','spu_interpreter_state','spu_compiler_idle','debug_workers_idle','jit_idle','cpu_limits'):
+            pairs.append((adapter/f'host/emucap_rpcs3_{name}.cpp','/emucap/emucap_rpcs3.cpp'))
     # Fingerprint every generated header and its overlay generator. No runtime
     # path enters the signature, so temporary directory names do not force rebuild.
     generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp')}
@@ -146,8 +175,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         output = cache / (source.name + '.o')
         metadata = output.with_suffix('.json')
         diagnostic_flag = '--trace-scheduler' in sys.argv and source.name == 'native_scheduler.cpp'
+        static_flag = static_profile and source.name == 'native_observe.cpp'
         signature = hashlib.sha256(entry['command'].encode() + source.read_bytes() +
-                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'')).hexdigest()
+                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'')).hexdigest()
         reuse = False
         if output.exists() and metadata.exists():
             old = json.loads(metadata.read_text())
@@ -169,6 +199,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         dependencies = output.with_suffix('.d')
         args[1:1] = ['-MD', '-MF', str(dependencies)]
         if diagnostic_flag: args.insert(1, '-DEMUCAP_RPCS3_DIAGNOSTIC_TRACE=1')
+        if static_flag: args.insert(1, '-DEMUCAP_RPCS3_STATIC_PROFILE=1')
         print('compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
         assert output.stat().st_size > 0
