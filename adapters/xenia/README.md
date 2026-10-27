@@ -40,7 +40,7 @@ None for an unencrypted homebrew `.xex`. Retail discs and packages are the opera
   the ring or parks in `WAIT_REG_MEM`. The main thread parks before DLL callbacks, queued APCs
   and its entry-point instruction for `start_frozen` (`pre_first_instruction`). The host
   KeTimeStampBundle timer and host-paced vblank are off; vblank currently remains tied to swap.
-  These scheduler changes are under runtime validation. Complete asynchronous device admission,
+  The Helengine replay checks below pass with these scheduler changes. Complete asynchronous device admission,
   independent periodic vblank and general title-wide scheduling remain open; strict replay
   rejects divergent state.
 - Under the deterministic guest token, unregistered or unsupported wait targets and
@@ -92,3 +92,21 @@ Dispatcher semantics and native completion ordering are covered by
 `sh adapters/xenia/tests/test-scheduler.sh`. Reproducible application to the pinned
 source and incremental hook reapplication are checked by
 `python3 adapters/xenia/tests/test-scheduler-hooks.py`.
+
+## Validated replay profile
+
+The Helengine homebrew profile passed native restart replay on 2026-10-27:
+two strict loads at frame 0, two strict loads at frame 2, continuation after
+each load, and loading/continuing in an independent process. Comparisons cover
+all 512 MiB of physical RAM, committed virtual pages including NOACCESS pages,
+allocation metadata, PPC context, logical clocks, scheduler and device witnesses,
+held buttons, memory writes and the rendered image. Unsupported pending callbacks
+or wait targets fail explicitly rather than using host timing.
+
+The final binary also passed the real MCP `analysis.verify_determinism` memory
+observation with two input replays from an entry snapshot. Its SHA256 is
+`c523ae37cef3e0fab41f3a07619314195396bd25ad7800e11d60cd0e5eb025a1`.
+Native frame-2 evidence used the preceding frozen binary and is retained
+separately; it is not attributed to the final binary. These checks establish
+the exercised profile. General title-wide scheduling, asynchronous device
+admission and independent periodic vblank remain open as described above.
