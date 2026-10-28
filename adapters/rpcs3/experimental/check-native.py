@@ -10,6 +10,16 @@ import ast
 import sys
 import hashlib
 
+private_watchdog = '--private-watchdog' in sys.argv
+watchdog_sdk = '--private-watchdog-sdk' in sys.argv
+if watchdog_sdk and not private_watchdog:
+    raise ValueError('watchdog SDK requires its actual opt-in')
+if private_watchdog:
+    from watchdog_builder import validate_options, verify_inputs
+    import watchdog_builder as watchdog
+    validate_options(sys.argv)
+    verify_inputs()
+
 NOUSB_ABI='emucap-private-input-before-backup-nousb-v1'
 NOUSB_DEFAULT_ABI='emucap-private-input-before-backup-v1'
 NOUSB_REQUIRED=['--private-input','--static-profile','--own-fields','--hle-vblank','--rsx-turns','--fxo-lifetime']
@@ -135,7 +145,7 @@ assert not sysio_continuation or sysio_sdk or private_evidence, 'linked SysIO re
 if private_evidence:private_evidence.mkdir(parents=True,exist_ok=False)
 private_records=[]
 runtime_marker=nousb_plan['runtime_abi']
-syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk or sysio_sdk
+syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk or sysio_sdk or watchdog_sdk
 assert not syntax_sdk or '--link' not in sys.argv, 'SDK mode cannot link/run Native'
 if not syntax_sdk and not record_build:
     for test in ('scheduler','boundary','dispatch','scheduler-device','scheduler-delegate'):
@@ -274,6 +284,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     shutil.copy2(adapter / 'experimental/native_replay.h', headers / 'native_replay.h')
     for original in (adapter / 'experimental').glob('native_*.h'):
         shutil.copy2(original, headers / original.name)
+    if private_watchdog:
+        watchdog.stage_headers(headers)
     shutil.copy2(root / 'emucap/adapters/_common/emucap_producer.h', headers / 'emucap_producer.h')
     for name in ('emucap_rpcs3_cpu.h', 'emucap_rpcs3_memory.h', 'emucap_rpcs3_kernel.h', 'emucap_rpcs3_rsx.h'):
         shutil.copy2(adapter / 'host' / name, headers / name)
@@ -282,6 +294,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         subprocess.run(['python3', str(adapter / 'experimental/apply-scheduler-trace-hooks.py'), str(overlay)], check=True)
     hooks.apply(overlay)
     subprocess.run(['python3', str(adapter / 'experimental/apply-dispatch-hooks.py'), str(overlay)], check=True)
+    if private_watchdog:
+        watchdog.seed_system(native_sdk, overlay)
     if static_profile:
         # SPU's pinned Thread.h shape checker runs before the additive debug
         # friends. All recipes preserve the existing native/poll/foreign bodies.
@@ -363,6 +377,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         subprocess.run(['python3',str(adapter/'experimental/apply-sysio-continuation-hooks.py'),
                         str(native_sdk),str(overlay)],check=True)
         sysio_manifest=json.loads((overlay/'sysio-continuation-manifest.json').read_text())
+    watchdog_manifest = watchdog.apply(native_sdk, overlay) if private_watchdog else None
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -484,6 +499,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 src.write_bytes(subprocess.check_output(['git','-C',str(native_sdk),'show','HEAD:rpcs3/Emu/'+rel]))
             pairs.append((src,'/Emu/'+rel))
         (overlay/'hle-command-roots.json').write_text(json.dumps({'recompiled_callers':roots,'out_of_line_definitions':'Cell/PPUThread.cpp'},indent=2))
+    if private_watchdog:
+        pairs = watchdog.route_pairs(pairs, overlay, headers)
     # Fingerprint every generated header and its overlay generator. No runtime
     # path enters the signature, so temporary directory names do not force rebuild.
     generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp', '.inl', '.inc', '.glsl')}
@@ -517,7 +534,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     objects = []
     sdk_checked=[]
     for index, (source, suffix) in enumerate(pairs):
-        sdk_names=({'native_observe.cpp','native_root.cpp','sysio_continuation.cpp',
+        sdk_names=({'System.cpp','sys_game.cpp','lv2.cpp',*watchdog.SOURCES,
+                    *(source.name for source,_ in pairs if watchdog.uses_selected_profile(source,headers))} if watchdog_sdk else
+                  {'native_observe.cpp','native_root.cpp','sysio_continuation.cpp',
                     'emucap_rpcs3_sysio_continuation.cpp','sys_io_.cpp','sys_event.cpp','sys_ppu_thread.cpp'} if sysio_sdk else
                   {'native_observe.cpp','native_root.cpp','native_lifecycle.cpp','raw_spu_lease.cpp',
                     'sys_spu.cpp','RawSPUThread.cpp'} if raw_spu_sdk else
@@ -544,6 +563,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         sysio_flag = sysio_continuation and source.name in ('native_observe.cpp','native_root.cpp','sysio_continuation.cpp')
         signature = hashlib.sha256(entry['command'].encode() + source.read_bytes() +
                                    (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'') + (b'fxo-hooks' if fxo_flag else b'') + (b'private-input' if input_flag else b'') + (b'raw-class-lease-v1' if raw_flag else b'') + (b'sysio-continuation-v1' if sysio_flag else b'')).hexdigest()
+        if private_watchdog and watchdog.uses_selected_profile(source,headers):
+            signature = hashlib.sha256(signature.encode()+b'watchdog-profile-layout-v1').hexdigest()
         reuse = False
         if output.exists() and metadata.exists():
             old = json.loads(metadata.read_text())
@@ -585,6 +606,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         if input_flag: args.insert(1, '-DEMUCAP_RPCS3_PRIVATE_INPUT=1')
         if raw_flag: args.insert(1, '-DEMUCAP_RPCS3_RAW_SPU_LEASE=1')
         if sysio_flag: args.insert(1, '-DEMUCAP_RPCS3_SYSIO_CONTINUATION=1')
+        if private_watchdog and watchdog.uses_selected_profile(source,headers): args.insert(1, '-DEMUCAP_RPCS3_WATCHDOG_PROFILE_LAYOUT=1')
         if syntax_sdk: args[1:1]=['-fsyntax-only','-O0','-fno-lto']
         print('SDK syntax' if syntax_sdk else 'compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
@@ -608,6 +630,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                     continue  # Generated-only: already in overlay_headers, never a Host Source alias.
                 if path.suffix == '.h' and path.parent == headers:
                     actual = (root / 'emucap/adapters/_common' / path.name if path.name == 'emucap_producer.h'
+                              else watchdog.header_origin(path.name) if private_watchdog and watchdog.header_origin(path.name)
                               else private_nousb_alias(nousb_plan,adapter,path.name))
                     # Base Source and effective overlay can differ after the
                     # intentional include flattening. Track BOTH hashes:
@@ -630,6 +653,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         require_private_nousb_units(nousb_plan,private_records,{source.name:source for source,_ in pairs})
         raw_object_symbols=[]
         nm=shutil.which('llvm-nm-21') or shutil.which('llvm-nm')
+        if private_watchdog:
+            watchdog_object_symbol = watchdog.object_symbol(private_records, nm)
         if raw_spu:
             expected={'raw_spu_lease.cpp':'try_hold_raw_class','sys_spu.cpp':'try_lock_limits_v1',
                       'RawSPUThread.cpp':'loader_entries_enrolled_v1'}
@@ -672,12 +697,19 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         # symbols were checked strong in each of the THREE selected objects.
         link += ['-Wl,-u,'+item['symbol'] for item in raw_object_symbols]
         if sysio_continuation: link += ['-Wl,--no-undefined']
+        if private_watchdog:
+            link += ['-Wl,--no-undefined', '-Wl,-u,' + watchdog.SYMBOL]
         link += objects + main_objects + ['-o', str(binary)]
         link += shlex.split(variables.get('LINK_PATH', '')) + shlex.split(variables['LINK_LIBRARIES'])
         assert not any('--whole-archive' in arg for arg in link), 'override objects require ordinary archive extraction'
         print('link isolated scheduler executable', binary, flush=True)
         subprocess.run(link, cwd=build, check=True)
         print('linked', binary, flush=True)
+        if private_watchdog:
+            watchdog_symbol = watchdog.linked_symbol(binary, nm)
+            (private_evidence/'private-watchdog-abi-symbol.txt').write_text(watchdog_symbol)
+            (private_evidence/'private-watchdog-object-symbol.txt').write_text(watchdog_object_symbol)
+            (private_evidence/'link-command.json').write_text(json.dumps(link,indent=2)+'\n')
         if raw_spu:
             rows=subprocess.check_output([nm,'--defined-only',str(binary)],text=True).splitlines()
             for item in raw_object_symbols:
@@ -766,6 +798,8 @@ if record_build and private_evidence:
             ('sysio_continuation.h','sysio_continuation.cpp','sysio_publication.h','apply-sysio-continuation-hooks.py')]
         selected_sources += [adapter/'host'/name for name in
             ('emucap_rpcs3_sysio_continuation.h','emucap_rpcs3_sysio_continuation.cpp')]
+    if private_watchdog:
+        selected_sources += watchdog.source_inputs()
     source_inputs={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
         for p in selected_sources}
     receipt={'sysio_continuation':sysio_continuation,'schema':1,'private_input':private_input,'raw_spu_lease':raw_spu,'runtime_abi':runtime_marker if private_input else 'raw-spu-class-lease-v1','sdk_only':syntax_sdk,
@@ -781,6 +815,9 @@ if record_build and private_evidence:
         receipt['sysio_defining_units']=['rpcs3/Emu/Cell/Modules/sys_io_.cpp','rpcs3/Emu/Cell/lv2/sys_event.cpp','rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp',
             'experimental/sysio_continuation.cpp','host/emucap_rpcs3_sysio_continuation.cpp']
         receipt['sysio_capture_mode']='complete-envelope companion; no sealed Partial mutation'
+    if private_watchdog:
+        receipt.update(compiled_private_watchdog=not syntax_sdk, private_watchdog_runtime_abi=watchdog.ABI,
+                       private_watchdog_overlay=watchdog_manifest, private_watchdog_capture_wired=False)
     for relative,expected in source_inputs.items():
         destination=private_evidence/'source-inputs'/relative
         destination.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(root/relative,destination)
@@ -800,6 +837,9 @@ if record_build and private_evidence:
         binding={key:receipt[key] for key in ('schema','private_input','runtime_abi','sdk_only','admission_supported','binary_sha256','source_sha256')}
         binding=private_nousb_binding(nousb_plan,binding)
         binding['compiler_input_manifest_sha256']=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        if private_watchdog:
+            binding.update(watchdog.binding_fields(receipt, private_evidence/'private-watchdog-abi-symbol.txt'))
+            (private_evidence/'private-watchdog-native-binding.json').write_text(json.dumps(binding,sort_keys=True,indent=2)+'\n')
         if sysio_continuation:
             # Only reached after a successful executable link with no-undefined.
             sysio_binding=dict(binding,sysio_compiled=True,diagnostic_only=True,

@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "reviewed_source_freeze": "e2bdd17699650485b4c58dc499514901700de597b64cd9d28fc996aba6f409a5",
+  "inputs_sha256": {
+    "private_watchdog_input/private_watchdog.cpp": "57f2d73a66f4224beedb9a964013c616f75f605989da78d58ccfd76d4c34dc1c",
+    "private_watchdog_input/native_watchdog_profile.cpp": "f9cc97b18960c3dbc717ef807f99bae47e10f9d12f0fc00b2f422ed870adb6bc",
+    "private_watchdog_input/native_profile.cpp": "5b0026fe06db308458ab452a1712f55813cdc67b6b5ef7e69463a2bce1fc80ea",
+    "private_watchdog_input/native_watchdog_profile.h": "bfe41686574da235007c5bdbe8fda76a422c0f6c549eda31fd23cf5642edb02a",
+    "private_watchdog_input/native_profile.h": "616cabe83d5c7018f5c711d34e8328bdfe75c9e529822f40b2dacccecb81cd36",
+    "private_watchdog_input/private_watchdog_state.h": "1c836d9e4c2382008450a8766732469b15541da2f1ea53fd27e371863f37a80d",
+    "private_watchdog_input/prepare-watchdog-bundle.py": "40dbe9235a061efcfcf390bc1e99389eda402a92bebd5e96f9dabf7970593c6f",
+    "private_watchdog_input/apply-private-watchdog-hooks.py": "b65a20a19b11171159c5a31da45be8b15b4cd5b562a58fc0ac3f3908bae3c843",
+    "private_watchdog_input/private_watchdog_native.inc": "b9b4d5107f9bdc010ae3026b3b3f64d7651a4716e35d13da9d245ed72bf69e0b",
+    "private_watchdog_input/overlay_files.py": "f3c3bb7716f0f064205fcb150437df0e85e9378d61e9a54268b08b2029bbaa34",
+    "private_watchdog_input/private_watchdog.h": "8906792b5e4343e6bcd941f7b55e1a717e65d5cffd3f0f928fda07807f847bc2",
+    "private-input-profile-exec.py": "bbafac2ed547e6a715379898f823ac79c93fb103971878a00d772b77121e747f"
+  }
+}
