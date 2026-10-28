@@ -12,6 +12,10 @@ import hashlib
 
 native_mcp = '--native-mcp' in sys.argv
 cold_controller = '--cold-controller' in sys.argv
+class_collection = '--class-collection' in sys.argv
+if class_collection:
+    required={'--native-mcp','--private-nousb','--private-watchdog','--raw-spu-lease','--sysio-continuation'}
+    if required-set(sys.argv):raise ValueError('class collection requires both actual private class providers and retained Raw/SysIO')
 if '--assembled-mcp-sdk' in sys.argv and not native_mcp:
     raise ValueError('assembled MCP SDK requires explicit native-mcp selection')
 if cold_controller and not native_mcp:
@@ -93,7 +97,7 @@ def private_nousb_alias(plan,adapter,name):
     return adapter/('experimental' if name.startswith('native_') or name in
         {'raw_spu_lease.h','sysio_continuation.h','sysio_publication.h','private_nousb.h',
          'cold_controller.h','cold_state.h','cold_ack.h','cold_storage.h',
-         'parked_pause.h','mcp_replay_ingress.h'} else 'host')/name
+         'parked_pause.h','mcp_replay_ingress.h','private_thread_writer_fence.h','class_collection.h'} else 'host')/name
 def seed_private_nousb_system(plan,native_sdk,overlay):
     if not plan['enabled']:return
     relative=Path('rpcs3/Emu/System.cpp');target=overlay/relative
@@ -135,6 +139,15 @@ if native_mcp:
     base_adapter=adapter
     adapter=prepare_adapter(root,base_adapter,base_adapter/'experimental/mcp_owned')
     nousb_plan=remap_nousb_plan(nousb_plan,base_adapter,adapter)
+thread_writers = native_mcp and (private_nousb or private_watchdog)
+if native_mcp and private_watchdog:
+    # Rebind the trusted module to the immutable selected source tree; default
+    # imports and the original frozen manifest remain byte-identical.
+    spec=importlib.util.spec_from_file_location('_emucap_owned_watchdog_builder',adapter/'experimental/watchdog_builder.py')
+    selected_watchdog=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(selected_watchdog)
+    selected_watchdog.verify_inputs()
+    watchdog=selected_watchdog
 native_sdk = (adapter / 'work/rpcs3').resolve()
 build = (native_sdk / 'build-emucap')
 commands = json.loads((build / 'compile_commands.json').read_text())
@@ -319,6 +332,10 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     if native_mcp:
         for staged in headers.iterdir():
             if staged.is_file():staged.chmod(staged.stat().st_mode|0o200)
+    if thread_writers:
+        shutil.copy2(adapter/'experimental/private_thread_writer_fence.h',headers/'private_thread_writer_fence.h')
+    if class_collection:
+        shutil.copy2(adapter/'experimental/class_collection.h',headers/'class_collection.h')
     if private_watchdog:
         watchdog.stage_headers(headers)
     shutil.copy2(root / 'emucap/adapters/_common/emucap_producer.h', headers / 'emucap_producer.h')
@@ -421,6 +438,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                         str(native_sdk),str(overlay)],check=True)
         sysio_manifest=json.loads((overlay/'sysio-continuation-manifest.json').read_text())
     watchdog_manifest = watchdog.apply(native_sdk, overlay) if private_watchdog else None
+    if thread_writers:
+        subprocess.run(['python3',str(adapter/'experimental/apply-private-thread-writer-hooks.py'),
+                        '--source',str(native_sdk),'--overlay',str(overlay)],check=True)
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     if cold_controller:
         pairs += [(overlay/relative,'/'+relative) for relative in cold_targets]
@@ -557,6 +577,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                for source,suffix in pairs]
     if private_watchdog:
         pairs = watchdog.route_pairs(pairs, overlay, headers)
+    if thread_writers:
+        pairs += [(overlay/'Utilities/Thread.cpp','/Utilities/Thread.cpp'),
+                  (adapter/'experimental/private_thread_writer_fence.cpp','/emucap/emucap_rpcs3.cpp')]
     # Fingerprint every generated header and its overlay generator. No runtime
     # path enters the signature, so temporary directory names do not force rebuild.
     generated = {str(path.relative_to(overlay)): digest(path) for path in overlay.rglob('*') if path.suffix in ('.h', '.hpp', '.inl', '.inc', '.glsl')}
@@ -608,6 +631,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             sdk_names={'native_observe.cpp','native_root.cpp','native_boundary.cpp','native_replay.cpp','native_input_profile.cpp','emucap_rpcs3.cpp','cellPad.cpp'}
             if cold_controller:
                 sdk_names |= {'cold_controller.cpp','native_rsx_turn.cpp',*(Path(p).name for p in cold_targets)}
+        if syntax_sdk and thread_writers:
+            sdk_names |= {'Thread.cpp','private_thread_writer_fence.cpp','sys_usbd.cpp',
+                          'sys_game.cpp','native_watchdog_profile.cpp'}
         if syntax_sdk and source.name not in sdk_names:
             continue
         entry = next(row for row in commands if row['file'].endswith(suffix))
@@ -675,6 +701,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         if raw_flag: args.insert(1, '-DEMUCAP_RPCS3_RAW_SPU_LEASE=1')
         if sysio_flag: args.insert(1, '-DEMUCAP_RPCS3_SYSIO_CONTINUATION=1')
         if private_watchdog and watchdog.uses_selected_profile(source,headers): args.insert(1, '-DEMUCAP_RPCS3_WATCHDOG_PROFILE_LAYOUT=1')
+        if class_collection: args.insert(1,'-DEMUCAP_RPCS3_CLASS_COLLECTION_V1=1')
         if native_mcp:
             args.insert(1,'-DEMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1=1')
             if cold_controller: args.insert(1,'-DEMUCAP_RPCS3_COLD_CONTROLLER=1')
@@ -885,6 +912,7 @@ if record_build and private_evidence:
              'native_callers':input_roots,'compiler_records':private_records}
     if native_mcp:
         receipt.update(native_mcp_selected=True,compiled_native_mcp=not syntax_sdk,
+            class_collection_selected=class_collection,compiled_class_collection=class_collection and not syntax_sdk,
             cold_controller_selected=cold_controller,
             compiled_cold_controller=cold_controller and not syntax_sdk,
             cold_controller_runtime_requirement='development-ready-v1',
