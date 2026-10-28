@@ -21,16 +21,26 @@ private_input_sdk = '--private-input-sdk' in sys.argv
 private_input = '--private-input' in sys.argv
 raw_spu = '--raw-spu-lease' in sys.argv
 raw_spu_sdk = '--raw-spu-sdk' in sys.argv
-record_build = private_input or raw_spu
+sysio_continuation = '--sysio-continuation' in sys.argv
+sysio_sdk = '--sysio-sdk' in sys.argv
+# BEFORE evidence/cache/overlay/compiler writes. No no-Raw publication path.
+if sysio_continuation:
+    required={'--static-profile','--own-fields','--hle-vblank','--rsx-turns',
+              '--fxo-lifetime','--raw-spu-lease','--private-input'}
+    missing=required-set(sys.argv)
+    assert not missing, ('SysIO requires actual Raw/private-input compile path',sorted(missing))
+assert not sysio_sdk or sysio_continuation, 'SysIO SDK requires its actual opt-in'
+record_build = private_input or raw_spu or sysio_continuation
 private_evidence = (Path(sys.argv[sys.argv.index('--private-input-evidence')+1])
                     if '--private-input-evidence' in sys.argv else None)
 if '--raw-spu-evidence' in sys.argv:
     assert private_evidence is None, 'one evidence directory per compilation'
     private_evidence=Path(sys.argv[sys.argv.index('--raw-spu-evidence')+1])
+assert not sysio_continuation or sysio_sdk or private_evidence, 'linked SysIO requires explicit compiler provenance directory'
 if private_evidence:private_evidence.mkdir(parents=True,exist_ok=False)
 private_records=[]
 runtime_marker='emucap-private-input-before-backup-v1'
-syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk
+syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk or sysio_sdk
 assert not syntax_sdk or '--link' not in sys.argv, 'SDK mode cannot link/run Native'
 if not syntax_sdk and not record_build:
     for test in ('scheduler','boundary','dispatch','scheduler-device','scheduler-delegate'):
@@ -51,6 +61,28 @@ assert not private_input or (fxo_lifetime and own_fields), 'private input requir
 assert not private_input_sdk or private_input, 'private input SDK requires its actual source overlay'
 assert not raw_spu or (fxo_lifetime and own_fields), 'Raw class capture requires the retained static/HLE/RSX/FXO selection'
 assert not raw_spu_sdk or raw_spu, 'Raw SDK requires actual Raw source selection'
+# Controller-side provenance, called while effective temporary C++ still exists.
+def archive_compiler_record(record,source,index):
+    if not private_evidence:return
+    saved=private_evidence/'effective-sources'/(f'{index:03d}-'+source.name)
+    saved.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(source,saved)
+    assert hashlib.sha256(saved.read_bytes()).hexdigest()==record['source_sha256'],('effective C++ changed',source)
+    record['effective_source_copy']=str(saved)
+    if syntax_sdk:return
+    output=Path(record['object']);expected=hashlib.sha256(output.read_bytes()).hexdigest()
+    assert record['object_sha256']==expected,('compiled/reused object changed before archive',output)
+    archived=private_evidence/'objects'/(f'{index:03d}-'+output.name)
+    archived.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(output,archived)
+    assert hashlib.sha256(archived.read_bytes()).hexdigest()==expected
+    record['object_copy']=str(archived)
+    metadata=output.with_suffix('.json')
+    saved_meta=private_evidence/'object-metadata'/(f'{index:03d}-'+metadata.name)
+    saved_meta.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(metadata,saved_meta)
+    record['metadata_copy']=str(saved_meta)
+    record['metadata_sha256']=hashlib.sha256(saved_meta.read_bytes()).hexdigest()
+    assert record['metadata_sha256']==hashlib.sha256(metadata.read_bytes()).hexdigest()
+
+
 def digest(path):
     key = str(path)
     if key not in header_hashes:
@@ -223,6 +255,13 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 destination=private_evidence/'generated'/name;destination.parent.mkdir(parents=True,exist_ok=True)
                 effective=overlay/name if (overlay/name).exists() else native_sdk/name
                 shutil.copyfile(effective,destination)
+    sysio_manifest=None
+    if sysio_continuation:
+        for name in ('sysio_continuation.h','sysio_publication.h'):
+            shutil.copy2(adapter/'experimental'/name,headers/name)
+        subprocess.run(['python3',str(adapter/'experimental/apply-sysio-continuation-hooks.py'),
+                        str(native_sdk),str(overlay)],check=True)
+        sysio_manifest=json.loads((overlay/'sysio-continuation-manifest.json').read_text())
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -240,6 +279,15 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     if raw_spu:
         pairs.append((adapter/'experimental/raw_spu_lease.cpp','/emucap/emucap_rpcs3.cpp'))
         for unit in raw_manifest['units']:
+            effective=Path(unit['overlay']);relative=str(effective.relative_to(overlay))
+            pairs.append((effective,'/'+relative))
+            if private_evidence:
+                destination=private_evidence/'generated'/relative;destination.parent.mkdir(parents=True,exist_ok=True)
+                shutil.copyfile(effective,destination)
+    if sysio_continuation:
+        pairs += [(adapter/'experimental/sysio_continuation.cpp','/emucap/emucap_rpcs3.cpp'),
+                  (adapter/'host/emucap_rpcs3_sysio_continuation.cpp','/emucap/emucap_rpcs3.cpp')]
+        for unit in sysio_manifest['units']:
             effective=Path(unit['overlay']);relative=str(effective.relative_to(overlay))
             pairs.append((effective,'/'+relative))
             if private_evidence:
@@ -346,7 +394,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # Adding the optional, uniquely named out-of-line sidecar header cannot
     # affect unrelated include resolution. Its actual users remain dependency
     # hashed; preserve the existing cache key for TUs which never include it.
-    stable_names=[p for p in generated if Path(p).suffix in ('.h','.hpp') and not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h','/native_root.h','/native_fxo_lifetime.h','/raw_spu_lease.h'))]
+    stable_names=[p for p in generated if Path(p).suffix in ('.h','.hpp') and not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h','/native_root.h','/native_fxo_lifetime.h','/raw_spu_lease.h','/sysio_continuation.h','/sysio_publication.h'))]
     overlay_signature = b'native-overlay-v4-private-quote-first' + json.dumps(sorted(stable_names)).encode()
     # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
     # its final composed source once, never duplicate the same object at link.
@@ -363,7 +411,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     objects = []
     sdk_checked=[]
     for index, (source, suffix) in enumerate(pairs):
-        sdk_names=({'native_observe.cpp','native_root.cpp','native_lifecycle.cpp','raw_spu_lease.cpp',
+        sdk_names=({'native_observe.cpp','native_root.cpp','sysio_continuation.cpp',
+                    'emucap_rpcs3_sysio_continuation.cpp','sys_io_.cpp','sys_event.cpp','sys_ppu_thread.cpp'} if sysio_sdk else
+                  {'native_observe.cpp','native_root.cpp','native_lifecycle.cpp','raw_spu_lease.cpp',
                     'sys_spu.cpp','RawSPUThread.cpp'} if raw_spu_sdk else
                   {'native_input_profile.cpp','private_input_config_v1.cpp','emucap_rpcs3_pad_state.cpp',
                     *(Path(p).name for p in input_roots)} if private_input_sdk else
@@ -383,8 +433,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         fxo_flag = fxo_lifetime and source.name == 'native_fxo_lifetime.cpp'
         input_flag = private_input and source.name == 'native_input_profile.cpp'
         raw_flag = raw_spu and source.name in ('native_observe.cpp','native_lifecycle.cpp','native_root.cpp')
+        sysio_flag = sysio_continuation and source.name in ('native_observe.cpp','native_root.cpp','sysio_continuation.cpp')
         signature = hashlib.sha256(entry['command'].encode() + source.read_bytes() +
-                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'') + (b'fxo-hooks' if fxo_flag else b'') + (b'private-input' if input_flag else b'') + (b'raw-class-lease-v1' if raw_flag else b'')).hexdigest()
+                                   (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'') + (b'fxo-hooks' if fxo_flag else b'') + (b'private-input' if input_flag else b'') + (b'raw-class-lease-v1' if raw_flag else b'') + (b'sysio-continuation-v1' if sysio_flag else b'')).hexdigest()
         reuse = False
         if output.exists() and metadata.exists():
             old = json.loads(metadata.read_text())
@@ -395,6 +446,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             if record_build:private_records.append({'source':str(source.relative_to(overlay)) if source.is_relative_to(overlay) else str(source.relative_to(root)),
                 'source_sha256':digest(source),'object':str(output),'object_sha256':digest(output),'reused':True,
                 'signature':signature,'command':entry['command'],'metadata':json.loads(metadata.read_text())})
+            if record_build:archive_compiler_record(private_records[-1],source,index)
             objects.append(str(output))
             continue
         for i, arg in enumerate(args):
@@ -424,11 +476,12 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         if fxo_flag: args.insert(1, '-DEMUCAP_RPCS3_FXO_LIFETIME_HOOKS=1')
         if input_flag: args.insert(1, '-DEMUCAP_RPCS3_PRIVATE_INPUT=1')
         if raw_flag: args.insert(1, '-DEMUCAP_RPCS3_RAW_SPU_LEASE=1')
+        if sysio_flag: args.insert(1, '-DEMUCAP_RPCS3_SYSIO_CONTINUATION=1')
         if syntax_sdk: args[1:1]=['-fsyntax-only','-O0','-fno-lto']
         print('SDK syntax' if syntax_sdk else 'compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
         if record_build:private_records.append({'source':str(source.relative_to(overlay)) if source.is_relative_to(overlay) else str(source.relative_to(root)),
-            'source_sha256':digest(source),'object':str(output),'reused':False,'signature':signature,
+            'source_sha256':digest(source),'object':str(output),**({'object_sha256':hashlib.sha256(output.read_bytes()).hexdigest()} if not syntax_sdk else {}),'reused':False,'signature':signature,
             'command':[word.replace(str(overlay),'$PRIVATE_OVERLAY') for word in args]})
         if syntax_sdk:
             sdk_checked.append(source.name)
@@ -442,13 +495,28 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             if path.is_relative_to(overlay):
                 relative = str(path.relative_to(overlay))
                 if relative in generated: overlays_used[relative] = generated[relative]
+                if path.name == 'emucap_build_id.h' and path.parent == headers:
+                    assert relative in generated, 'generated build ID lacks preserved overlay hash'
+                    continue  # Generated-only: already in overlay_headers, never a Host Source alias.
                 if path.suffix == '.h' and path.parent == headers:
                     actual = (root / 'emucap/adapters/_common' / path.name if path.name == 'emucap_producer.h'
-                              else adapter / ('experimental' if path.name.startswith('native_') else 'host') / path.name)
-                    headers_used[str(actual)] = digest(path)
+                              else adapter / ('experimental' if path.name.startswith('native_') or path.name in {'raw_spu_lease.h','sysio_continuation.h','sysio_publication.h','private_nousb.h'} else 'host') / path.name)
+                    # Base Source and effective overlay can differ after the
+                    # intentional include flattening. Track BOTH hashes:
+                    # overlays_used above owns the bytes actually compiled.
+                    assert relative in generated, 'compiled header alias lacks its effective overlay hash'
+                    headers_used[str(actual)] = digest(actual)
                 continue
             headers_used[str(path)] = digest(path)
+        invalid_headers = [
+            {'path': p, 'expected': h,
+             'actual': hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).is_file() else None}
+            for p,h in headers_used.items()
+            if not Path(p).is_file() or hashlib.sha256(Path(p).read_bytes()).hexdigest()!=h
+        ]
+        assert not invalid_headers, ('metadata header alias missing or differs from actual compiled bytes', invalid_headers)
         metadata.write_text(json.dumps({'signature': signature, 'headers': headers_used, 'overlay_headers': overlays_used}))
+        if record_build:archive_compiler_record(private_records[-1],source,index)
         objects.append(str(output))
     if '--link' in sys.argv:
         raw_object_symbols=[]
@@ -494,6 +562,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         # Retain the actual out-of-line definitions after ThinLTO. The same
         # symbols were checked strong in each of the THREE selected objects.
         link += ['-Wl,-u,'+item['symbol'] for item in raw_object_symbols]
+        if sysio_continuation: link += ['-Wl,--no-undefined']
         link += objects + main_objects + ['-o', str(binary)]
         link += shlex.split(variables.get('LINK_PATH', '')) + shlex.split(variables['LINK_LIBRARIES'])
         assert not any('--whole-archive' in arg for arg in link), 'override objects require ordinary archive extraction'
@@ -580,11 +649,21 @@ if record_build and private_evidence:
             'apply-raw-spu-lease-hooks.py','native_fxo_lifetime.h','native_fxo_lifetime.cpp',
             'fxo_lifecycle_gate.h','fxo_lifecycle_gate.cpp')),
             adapter/'host/emucap_rpcs3_lifecycle_state.h',adapter/'host/emucap_rpcs3_lifecycle_state.cpp']
+    if sysio_continuation:
+        selected_sources += [adapter/'experimental'/name for name in
+            ('sysio_continuation.h','sysio_continuation.cpp','sysio_publication.h','apply-sysio-continuation-hooks.py')]
+        selected_sources += [adapter/'host'/name for name in
+            ('emucap_rpcs3_sysio_continuation.h','emucap_rpcs3_sysio_continuation.cpp')]
     source_inputs={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
         for p in selected_sources}
-    receipt={'schema':1,'private_input':private_input,'raw_spu_lease':raw_spu,'runtime_abi':runtime_marker if private_input else 'raw-spu-class-lease-v1','sdk_only':syntax_sdk,
+    receipt={'sysio_continuation':sysio_continuation,'schema':1,'private_input':private_input,'raw_spu_lease':raw_spu,'runtime_abi':runtime_marker if private_input else 'raw-spu-class-lease-v1','sdk_only':syntax_sdk,
              'admission_supported':False,'source_sha256':source_inputs,'generated_sha256':generated,
              'native_callers':input_roots,'compiler_records':private_records}
+    if sysio_continuation:
+        receipt['sysio_overlay']=sysio_manifest
+        receipt['sysio_defining_units']=['rpcs3/Emu/Cell/Modules/sys_io_.cpp','rpcs3/Emu/Cell/lv2/sys_event.cpp','rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp',
+            'experimental/sysio_continuation.cpp','host/emucap_rpcs3_sysio_continuation.cpp']
+        receipt['sysio_capture_mode']='complete-envelope companion; no sealed Partial mutation'
     for relative,expected in source_inputs.items():
         destination=private_evidence/'source-inputs'/relative
         destination.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(root/relative,destination)
@@ -603,6 +682,11 @@ if record_build and private_evidence:
     if '--link' in sys.argv:
         binding={key:receipt[key] for key in ('schema','private_input','runtime_abi','sdk_only','admission_supported','binary_sha256','source_sha256')}
         binding['compiler_input_manifest_sha256']=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        if sysio_continuation:
+            # Only reached after a successful executable link with no-undefined.
+            sysio_binding=dict(binding,sysio_compiled=True,diagnostic_only=True,
+                compiler_input_manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest())
+            (private_evidence/'sysio-native-binding.json').write_text(json.dumps(sysio_binding,sort_keys=True,indent=2)+'\n')
         if raw_spu:
             binding['raw_spu_lease']=True
             binding['raw_object_symbols_sha256']=hashlib.sha256((private_evidence/'raw-object-symbols.json').read_bytes()).hexdigest()

@@ -5,7 +5,7 @@ import argparse,hashlib,importlib.util,json,subprocess,sys
 from overlay_files import TemporaryOverlay
 sys.dont_write_bytecode=True
 PIN='2d103407f8715a4feff64012bd2d195878965822'
-TARGETS=tuple(map(Path,('rpcs3/Emu/Cell/Modules/sys_io_.cpp','rpcs3/Emu/Cell/lv2/sys_event.cpp')))
+TARGETS=tuple(map(Path,('rpcs3/Emu/Cell/Modules/sys_io_.cpp','rpcs3/Emu/Cell/lv2/sys_event.cpp','rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp')))
 MANIFEST=Path('sysio-continuation-manifest.json')
 NS='emucap_rpcs3::sysio_native::'
 INCLUDE='#include "sysio_continuation.h" // EMUCAP_SYSIO:include\n'
@@ -59,7 +59,8 @@ def transform(relative,text):
         text=change(text,'cellPad_NotifyStateChange(arg2, arg3, false)',NS+'notify(ppu, arg2, arg3)','notify')
         tail='\t\t}\n\t}\n\n\tsys_io.notice("config_event_entry():'
         text=change(text,tail,'\t\t}\n\t\telse if ('+NS+'enabled()) '+NS+'skip_notify(ppu); // EMUCAP_SYSIO:skip\n\t}\n\n\tsys_io.notice("config_event_entry():','skip')
-        text=insert(text,'\t\tcfg.ppu_id = static_cast<u32>(*_tid);\n','\t\t'+NS+'bind(ppu, cfg.ppu_id, cfg.queue_id);','bind')
+        text=insert(text,'\t\tcfg.queue_id = *queue_id;\n','\t\t'+NS+'CreationFrame emucap_sysio_birth(ppu, cfg.queue_id);','birth-frame')
+        text=insert(text,'\t\tcfg.ppu_id = static_cast<u32>(*_tid);\n','\t\temucap_sysio_birth.finish(cfg.ppu_id);','birth-finish')
         text=insert(text,'\tsys_io.notice("config_event_entry(): Exited with the following error code: %s", CellError{static_cast<u32>(ppu.gpr[3])});\n','\t'+NS+'finish(ppu);','finish')
         text=insert(text,'\tif (cfg.init_ctr && cfg.init_ctr-- == 1)\n\t{\n','\t\t'+NS+'stopping(ppu, cfg.ppu_id, cfg.queue_id);','stop')
         spec=importlib.util.spec_from_file_location('sysio_libio_definition',Path(__file__).with_name('apply-libio-state-hooks.py'))
@@ -69,6 +70,11 @@ def transform(relative,text):
             if text.count(CONFIG)!=1:raise SystemExit('conflicting actual sys_io config hold')
         else:text+=CONFIG
         return text
+    if relative.name=='sys_ppu_thread.cpp':
+        seam='\tppu.check_state();\n\t*thread_id = tid;\n'
+        text=change(text,seam,'\t'+NS+'after_ppu_create(ppu, tid); // EMUCAP_SYSIO:birth-created\n'+seam,'birth-created')
+        signature='error_code sys_ppu_thread_start(ppu_thread& ppu, u32 thread_id)\n{\n'
+        return insert(text,signature,'\t'+NS+'before_ppu_start(ppu, thread_id);','birth-start')
     # First statement: real actor/cut + writer capability BEFORE Native stores.
     text=insert(text,'CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_event_port* port)\n{\n',
         '\t'+NS+'QueueEffects emucap_sysio_effects(*this, '+event_fields('event')+');','send-entry')
@@ -113,7 +119,7 @@ def apply(source,destination):
         'native_effects_require':'private actual NativeQueueSourceActor + same-frame IDM/FXO + short writer lease',
         'pad_receipt':False,'global_admission':False},indent=2)+'\n'
     changes={p:t for p,t in prepared.items() if overlay.read_optional(p)!=t};overlay.commit(changes)
-    print('sys_io per-PPU continuation: two Native TUs, no active wiring/admission; /tmp only')
+    print('sys_io per-PPU continuation: three Native TUs, pre-start enrollment; /tmp only')
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('source',type=Path);parser.add_argument('destination',type=Path)
     args=parser.parse_args();apply(args.source,args.destination)

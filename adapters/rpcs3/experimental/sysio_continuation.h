@@ -15,6 +15,23 @@ namespace emucap_rpcs3::observe {struct Partial;}
 namespace emucap_rpcs3::sysio_native {
 bool enabled();
 void bind(ppu_thread& source,std::uint32_t receiver,std::uint32_t queue);
+// Scoped selection around the existing LLE creation call. No Native lock or
+// Core ownership is retained across guest execution. Actual syscall hooks
+// revalidate physical authority before binding and before the first start.
+class CreationFrame {
+  struct State;std::unique_ptr<State> state_;
+  static thread_local State* active_;
+  friend void after_ppu_create(ppu_thread&,std::uint32_t);
+  friend void before_ppu_start(ppu_thread&,std::uint32_t);
+public:
+  CreationFrame(ppu_thread&,std::uint32_t queue);
+  ~CreationFrame();
+  CreationFrame(const CreationFrame&)=delete;
+  CreationFrame& operator=(const CreationFrame&)=delete;
+  void finish(std::uint32_t receiver);
+};
+void after_ppu_create(ppu_thread&,std::uint32_t receiver);
+void before_ppu_start(ppu_thread&,std::uint32_t receiver);
 void arm(ppu_thread&,std::uint32_t queue);
 error_code receive(ppu_thread&,std::uint32_t queue);
 void delay(ppu_thread&,std::uint64_t usec,bool retry);
@@ -53,12 +70,22 @@ template<class Function> auto receive_queue(QueueEffects& effects,u32 id,Functio
   effects.release_native_locks();return result;
 }
 
+// Actual fields read only while the same native class/queue/Pad cut is held.
+struct DiagnosticNative {
+  bool config_present=false,queue_exists=false,spu_waiter=false;
+  std::int32_t config_counter=0;
+  std::uint32_t ppu=0,queue=0,ppu_waiter=0;
+  std::uint64_t gpr[4]{},start=0,end=0;
+  sysio_continuation::CoreActor core;
+  std::vector<sysio_continuation::Event> events;
+};
 class CaptureLease {
   struct Impl;std::unique_ptr<Impl> impl_;
 public:
   CaptureLease();~CaptureLease();CaptureLease(const CaptureLease&)=delete;CaptureLease& operator=(const CaptureLease&)=delete;
   bool check(std::string&);
   bool snapshot(sysio_continuation::Snapshot&,std::string&);
+  bool diagnostic(DiagnosticNative&,std::string&);
 private:
   friend bool try_capture(const native_root::IdentityCut<native_fxo_lifetime::Reader,::reader_lock>&,
       const observe::Partial&,const std::function<bool()>&,CaptureLease&,std::string&);

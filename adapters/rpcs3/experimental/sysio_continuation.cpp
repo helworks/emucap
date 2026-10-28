@@ -82,6 +82,63 @@ void bind(ppu_thread& source,std::uint32_t receiver,std::uint32_t queue){
   std::string error;m.require(m.write->bind(key,position(),error),error);
   {std::lock_guard lock(bindings_mutex);if(auto it=bindings.find(receiver);it!=bindings.end()&&it->second!=key)reject("config PPU binding changed");bindings[receiver]=key;}
 }
+struct CreationFrame::State {
+  ppu_thread* source=nullptr;
+  std::uint32_t queue=0,receiver=0;
+  std::thread::id owner=std::this_thread::get_id();
+  bool started=false,finished=false;
+  void source_is(ppu_thread& cpu)const {
+    if(owner!=std::this_thread::get_id()||source!=&cpu||
+       cpu_thread::get_current<ppu_thread>()!=&cpu)
+      reject("config creation frame belongs to a foreign Native PPU/thread");
+  }
+};
+thread_local CreationFrame::State* CreationFrame::active_=nullptr;
+CreationFrame::CreationFrame(ppu_thread& source,std::uint32_t queue){
+  if(!enabled())return;
+  if(active_)reject("nested config PPU creation frame");
+  NativeQueueSourceActor actor;
+  if(&actor.source()!=&source)reject("foreign config PPU creator");
+  (void)actor.queue({0,queue});
+  state_=std::make_unique<State>();state_->source=&source;state_->queue=queue;
+  active_=state_.get();
+}
+CreationFrame::~CreationFrame(){
+  if(!state_)return;
+  if(active_!=state_.get()||state_->owner!=std::this_thread::get_id())std::terminate();
+  active_=nullptr;
+}
+void after_ppu_create(ppu_thread& source,std::uint32_t receiver){
+  if(!CreationFrame::active_)return;
+  auto& frame=*CreationFrame::active_;frame.source_is(source);
+  if(!enabled()||!receiver||frame.receiver||frame.started||frame.finished)
+    reject("duplicate/revoked config child creation");
+  {
+    NativeQueueSourceActor actor;
+    auto& child=actor.receiver({receiver,frame.queue});
+    if(!(child.state & cpu_flag::stop))reject("config child already runnable before enrollment");
+  }
+  bind(source,receiver,frame.queue);
+  frame.receiver=receiver;
+}
+void before_ppu_start(ppu_thread& source,std::uint32_t receiver){
+  if(!CreationFrame::active_)return;
+  auto& frame=*CreationFrame::active_;frame.source_is(source);
+  if(!enabled()||frame.receiver!=receiver||!receiver||frame.started||frame.finished)
+    reject("unbound/foreign/duplicate config child start");
+  NativeQueueSourceActor actor;
+  if(!(actor.receiver({receiver,frame.queue}).state & cpu_flag::stop))
+    reject("config child stop flag removed before validated start");
+  if(lookup_ppu(receiver)!=s::Key{receiver,frame.queue})reject("config child binding revoked before start");
+  frame.started=true;
+}
+void CreationFrame::finish(std::uint32_t receiver){
+  if(!state_)return;
+  state_->source_is(*state_->source);
+  if(active_!=state_.get()||state_->finished||!state_->started||state_->receiver!=receiver||!receiver)
+    reject("returned config PPU differs from the enrolled/start-validated child");
+  state_->finished=true;
+}
 void arm(ppu_thread& cpu,std::uint32_t queue){
   if(!enabled())return;Mutation m;const auto key=lookup_ppu(cpu.id);
   if(key.queue!=queue||&m.actor.receiver(key)!=&cpu||&m.actor.source()!=&cpu)reject("receive arm has foreign actual PPU/queue");
@@ -240,6 +297,35 @@ bool CaptureLease::snapshot(s::Snapshot& output,std::string& error){
   }
   if(!check(error))return false;
   output=std::move(staged);return true;
+}
+bool CaptureLease::diagnostic(DiagnosticNative& output,std::string& error) {
+  if(!check(error))return false;
+  DiagnosticNative value;const auto& cfg=impl_->config->fields();
+  value.config_present=cfg.present;value.config_counter=cfg.counter;value.ppu=cfg.ppu;value.queue=cfg.queue;
+  if(impl_->ppu) {
+    for(unsigned i=0;i<4;++i)value.gpr[i]=impl_->ppu->gpr[4+i];
+    value.start=impl_->ppu->start_time;value.end=impl_->ppu->end_time;
+  }
+  if(impl_->queue) {
+    value.queue_exists=impl_->queue->exists;value.spu_waiter=impl_->queue->sq!=nullptr;
+    if(impl_->queue->pq) {
+      // The existing snapshot validation only supports this exact config waiter.
+      if(impl_->queue->pq!=impl_->ppu){error="foreign actual config queue waiter";return false;}
+      value.ppu_waiter=impl_->ppu->id;
+    }
+    for(const auto& e:impl_->queue->events)value.events.push_back({std::get<0>(e),std::get<1>(e),std::get<2>(e),std::get<3>(e)});
+  }
+  const auto words=native_scheduler::semantic_words();value.core.ppu=cfg.ppu;
+  const auto prefix="scheduler.actor."+std::to_string(cfg.ppu)+".";
+  bool phase=false,deadline=false,transition=false;
+  for(const auto& [key,v]:words) {
+    if(key==prefix+"phase"){value.core.phase=static_cast<s::ActorPhase>(v);phase=true;}
+    if(key==prefix+"deadline"){value.core.deadline=v;deadline=true;}
+    if(key=="scheduler.transaction.actor"){value.core.transition=v;transition=true;}
+  }
+  if(cfg.ppu&&(!phase||!deadline||!transition)){error="actual config Core diagnostic unavailable";return false;}
+  if(!check(error))return false;
+  output=std::move(value);return true;
 }
 bool try_capture(const native_root::NativeIdentityCut& cut,const observe::Partial& source,
     const std::function<bool()>& frozen,CaptureLease& output,std::string& error){

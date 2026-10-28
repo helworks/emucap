@@ -11,6 +11,7 @@
 #include "emucap_rpcs3_diagnostic_identity.h"
 class reader_lock;
 namespace emucap_rpcs3::native_lifecycle {template<class Cut> class RawFrame;}
+namespace emucap_rpcs3::sysio_native {class Publication;}
 namespace emucap_rpcs3::native_root {
 // Serialize completely before the FINAL retained check. The publisher receives
 // owned bytes only AFTER that callback and its immediate actual post-check.
@@ -99,6 +100,38 @@ struct Status {
   std::vector<std::string> verified_provenance_negatives;
   std::string admission_error;
 };
+// Actual production guard used by write_trace; dependent types allow a real
+// RawFrame/Gate fixture without importing Native CPU/renderer definitions.
+template<class RawFrame,class Companion> bool retain_diagnostic_publication(
+    const Status& status,RawFrame* raw,Companion* companion,std::string& error) {
+  const auto same=[&] {
+    // Direct owner/physical check before accessing any borrowed frame members.
+    if(raw&&!raw->actual(error))return false;
+    bool has_raw=false;
+    for(const auto& family:status.lifecycle_status)
+      if(family.family==lifecycle_state::Family::raw_spu_cleanup&&
+         family.outcome!=lifecycle_state::Outcome::unsupported)has_raw=true;
+    if(has_raw&&(!raw||!raw->raw().engaged())) {
+      error="Raw Root publication lost its class hold";return false;
+    }
+    if(companion&&!companion->bound(status,error))return false;
+    if(raw) {
+      const auto origin=raw->origin();const auto& lifecycle=raw->lifecycle();
+      if(origin.generation!=status.generation||origin.serial!=status.capture_serial||
+         (lifecycle?lifecycle->families!=status.lifecycle_status:!status.lifecycle_status.empty())) {
+        error="Raw Root publication is foreign or changed";return false;
+      }
+    }
+    return true;
+  };
+  if(!same())return false;
+  if(companion) {
+    if(!companion->check(error,raw))return false;
+  } else if(raw&&!raw->check(error))return false;
+  // Recheck the FULL Root/Raw/companion relation after the last callback too.
+  return same();
+}
+
 // Observes the existing same-generation projection results, not Native objects.
 // The strict admission observer is invoked with UNKNOWN global writer/lifetime
 // contracts until an actual retained Root lease is implemented. Return true
@@ -109,7 +142,11 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
              native_lifecycle::RawFrame<NativeIdentityCut>* raw_frame=nullptr);
 bool write_trace(const Status&,uint64_t tick,uint64_t actor,uint64_t sequence,
                  const std::string& path,std::string& error,
-                 native_lifecycle::RawFrame<NativeIdentityCut>* raw_frame=nullptr);
+                 native_lifecycle::RawFrame<NativeIdentityCut>* raw_frame=nullptr
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+                 ,sysio_native::Publication* sysio=nullptr
+#endif
+);
 // Explicit private Native diagnostic: exercise the real consumer under a valid
 // held boundary with stale/incomplete origin metadata. No Guest mutation.
 bool test_provenance_rejections(uint64_t,const std::function<bool()>&,

@@ -3,6 +3,9 @@
 #include "native_root.h"
 #include "native_observe.h"
 #include "native_lifecycle.h"
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+#include "sysio_publication.h"
+#endif
 #include "admission_observer.h"
 #include "emucap_rpcs3_fxo_admission.h"
 #include "emucap_rpcs3_observation_guard.h"
@@ -206,7 +209,16 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   output=std::move(result);error.clear();return true;
 }
 bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequence,
-                 const std::string& path,std::string& error,native_lifecycle::NativeRawFrame* raw_frame) {
+                 const std::string& path,std::string& error,native_lifecycle::NativeRawFrame* raw_frame
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+                 ,sysio_native::Publication* sysio
+#endif
+) {
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+  const auto held=[&](std::string& why){
+    return retain_diagnostic_publication(status,raw_frame,sysio,why);
+  };
+#else
   const auto held=[&](std::string& why){
     bool has_raw=false;
     for(const auto& family:status.lifecycle_status)if(family.family==lifecycle_state::Family::raw_spu_cleanup&&
@@ -221,6 +233,7 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
     }
     return raw_frame->check(why);
   };
+#endif
   return publish_retained(held,[&]{
   using emucap_producer::Json;
   Json root=Json::object();root.set("schema",Json(1));
@@ -266,6 +279,9 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
     families.push(std::move(row));
   }
   root.set("families",families);
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+  if(sysio)root.set("sysio_continuation",sysio->json());
+#endif
   const auto text=root.dump()+"\n";
   return std::vector<uint8_t>(text.begin(),text.end());
   },[&](const auto& bytes,std::string& why){

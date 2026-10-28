@@ -4,6 +4,9 @@
 #include "stdafx.h"
 #include "native_observe.h"
 #include "native_root.h"
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+#include "sysio_publication.h"
+#endif
 #include "native_lifecycle.h"
 #include "native_fxo_lifetime.h"
 #include "native_scheduler.h"
@@ -613,6 +616,16 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
   } else
 #endif
     result.capture_complete=true;
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+  // Companion only AFTER the owner completed the capture envelope above.
+  // No field of sealed result (RAM/CPU/lifecycle/digests) is changed below.
+  std::unique_ptr<sysio_native::Publication> sysio_publication;
+  if(sysio_native::enabled()) {
+    if(!identity_cut||!identity_cut->actual(result.identity_origin,error))return false;
+    sysio_publication=std::make_unique<sysio_native::Publication>(*identity_cut,result,frozen);
+    if(!sysio_publication->acquire(frozen,error))return false;
+  }
+#endif
   native_root::Status root_status;
   if (!native_root::capture(generation,frozen,result,root_status,error,
                            identity_cut?&*identity_cut:nullptr,raw_publication)) return false;
@@ -625,11 +638,24 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen, uin
     const auto position=native_scheduler::checkpoint();
     const auto path=std::string(directory)+"/root/generation-"+std::to_string(generation)+
       "-capture-"+std::to_string(result.capture_serial)+".json";
-    if(!native_root::write_trace(root_status,position.tick,position.actor,position.sequence,path,error,raw_publication))return false;
-  } else if(raw_publication&&!raw_publication->check(error)) {
+    if(!native_root::write_trace(root_status,position.tick,position.actor,position.sequence,path,error,raw_publication
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+      ,sysio_publication.get()
+#endif
+      ))return false;
+  } else if(
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+    sysio_publication?!sysio_publication->check(error,raw_publication):(raw_publication&&!raw_publication->check(error))
+#else
+    raw_publication&&!raw_publication->check(error)
+#endif
+  ) {
     // FINAL for owned-result publication when no diagnostic file requested.
     return false;
   }
+#ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
+  if(sysio_publication&&!sysio_publication->actual(error))return false;
+#endif
   if(raw_publication) {
     // The last arbitrary callback was POSTserialize/PREpublication above.
     // Only actual physical checks here; never invoke a stale callback AFTER
