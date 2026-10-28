@@ -10,6 +10,17 @@ import ast
 import sys
 import hashlib
 
+native_mcp = '--native-mcp' in sys.argv
+cold_controller = '--cold-controller' in sys.argv
+if '--assembled-mcp-sdk' in sys.argv and not native_mcp:
+    raise ValueError('assembled MCP SDK requires explicit native-mcp selection')
+if cold_controller and not native_mcp:
+    raise ValueError('cold-controller requires explicit native-mcp selection')
+if native_mcp:
+    required={'--cold-controller','--private-input','--fxo-lifetime','--rsx-turns'}
+    if required-set(sys.argv):raise ValueError('MCP requires its actual cold/input/FXO/RSX selection')
+    if '--private-nousb-preflight' in sys.argv:raise ValueError('NoUSB-only preflight does not bind the optional MCP source selection')
+
 private_watchdog = '--private-watchdog' in sys.argv
 watchdog_sdk = '--private-watchdog-sdk' in sys.argv
 if watchdog_sdk and not private_watchdog:
@@ -80,7 +91,9 @@ def private_nousb_source(plan,adapter,name):
 def private_nousb_alias(plan,adapter,name):
     if plan['enabled'] and name in plan['files']:return Path(plan['files'][name]['path'])
     return adapter/('experimental' if name.startswith('native_') or name in
-        {'raw_spu_lease.h','sysio_continuation.h','sysio_publication.h','private_nousb.h'} else 'host')/name
+        {'raw_spu_lease.h','sysio_continuation.h','sysio_publication.h','private_nousb.h',
+         'cold_controller.h','cold_state.h','cold_ack.h','cold_storage.h',
+         'parked_pause.h','mcp_replay_ingress.h'} else 'host')/name
 def seed_private_nousb_system(plan,native_sdk,overlay):
     if not plan['enabled']:return
     relative=Path('rpcs3/Emu/System.cpp');target=overlay/relative
@@ -115,8 +128,13 @@ nousb_plan = private_nousb_plan(sys.argv[1:],Path(__file__).resolve().parents[4]
 private_nousb = nousb_plan['enabled']
 if '--private-nousb-preflight' in sys.argv:
     print(json.dumps(nousb_plan,sort_keys=True));raise SystemExit(0)
-root = Path('/home/helena/dev/helworks-emu')
-adapter = root / 'emucap/adapters/rpcs3'
+root = Path(__file__).resolve().parents[4]
+adapter = root/'emucap/adapters/rpcs3'
+if native_mcp:
+    from mcp_owned_builder import prepare_adapter, remap_nousb_plan
+    base_adapter=adapter
+    adapter=prepare_adapter(root,base_adapter,base_adapter/'experimental/mcp_owned')
+    nousb_plan=remap_nousb_plan(nousb_plan,base_adapter,adapter)
 native_sdk = (adapter / 'work/rpcs3').resolve()
 build = (native_sdk / 'build-emucap')
 commands = json.loads((build / 'compile_commands.json').read_text())
@@ -145,7 +163,7 @@ assert not sysio_continuation or sysio_sdk or private_evidence, 'linked SysIO re
 if private_evidence:private_evidence.mkdir(parents=True,exist_ok=False)
 private_records=[]
 runtime_marker=nousb_plan['runtime_abi']
-syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk or sysio_sdk or watchdog_sdk
+syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk or sysio_sdk or watchdog_sdk or (native_mcp and '--assembled-mcp-sdk' in sys.argv)
 assert not syntax_sdk or '--link' not in sys.argv, 'SDK mode cannot link/run Native'
 if not syntax_sdk and not record_build:
     for test in ('scheduler','boundary','dispatch','scheduler-device','scheduler-delegate'):
@@ -278,12 +296,29 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             shutil.copy2(original, destination)
     headers = overlay / 'rpcs3/Emu/emucap'
     headers.mkdir(parents=True, exist_ok=True)
+    if native_mcp:
+        # The cached SDK predates the atomic MCP tuple accessor. Its bridge and
+        # cellPad callers must see the same reviewed host declaration, alongside
+        # the single physical pause/observation header set used by Root.
+        shutil.copy2(adapter/'host/emucap_rpcs3.h',headers/'emucap_rpcs3.h')
+        shutil.copy2(adapter/'host/emucap_rpcs3_observation_guard.h',headers/'emucap_rpcs3_observation_guard.h')
+        shutil.copy2(adapter/'experimental/mcp_replay_ingress.h',headers/'mcp_replay_ingress.h')
+        for name in ('cold_controller.h','cold_state.h','cold_ack.h','cold_storage.h','parked_pause.h'):
+            shutil.copy2(adapter/'experimental'/name,headers/name)
     shutil.copy2(adapter / 'experimental/native_scheduler.h', headers / 'native_scheduler.h')
     shutil.copy2(adapter / 'experimental/native_observe.h', headers / 'native_observe.h')
     shutil.copy2(adapter / 'experimental/native_boundary.h', headers / 'native_boundary.h')
     shutil.copy2(adapter / 'experimental/native_replay.h', headers / 'native_replay.h')
+    if native_mcp:
+        # Immutable selected sources may be 0444. Only the private generated
+        # copies are edited by later composition recipes.
+        for staged in headers.iterdir():
+            if staged.is_file():staged.chmod(staged.stat().st_mode|0o200)
     for original in (adapter / 'experimental').glob('native_*.h'):
         shutil.copy2(original, headers / original.name)
+    if native_mcp:
+        for staged in headers.iterdir():
+            if staged.is_file():staged.chmod(staged.stat().st_mode|0o200)
     if private_watchdog:
         watchdog.stage_headers(headers)
     shutil.copy2(root / 'emucap/adapters/_common/emucap_producer.h', headers / 'emucap_producer.h')
@@ -293,6 +328,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     if '--trace-scheduler' in sys.argv:
         subprocess.run(['python3', str(adapter / 'experimental/apply-scheduler-trace-hooks.py'), str(overlay)], check=True)
     hooks.apply(overlay)
+    if native_mcp:
+        subprocess.run(['python3',str(adapter/'experimental/apply-mcp-replay-bridge.py'),
+                        str(headers/'emucap_rpcs3.cpp')],check=True)
     subprocess.run(['python3', str(adapter / 'experimental/apply-dispatch-hooks.py'), str(overlay)], check=True)
     if private_watchdog:
         watchdog.seed_system(native_sdk, overlay)
@@ -343,6 +381,11 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         subprocess.run(['python3',str(adapter/'experimental/apply-fifo-state-hooks.py'),
                         str(native_sdk),str(overlay)],check=True)
         subprocess.run(['python3',str(adapter/'experimental/apply-rsx-turn-hooks.py'),str(overlay)],check=True)
+    cold_targets=('rpcs3/Emu/System.cpp','rpcs3/Emu/RSX/RSXThread.cpp',
+                  'rpcs3/rpcs3qt/gui_application.cpp','rpcs3/headless_application.cpp')
+    if cold_controller:
+        subprocess.run(['python3',str(adapter/'experimental/apply-cold-hooks.py'),
+                        str(native_sdk),str(overlay)],check=True)
     fxo_manifest = None
     if fxo_lifetime:
         subprocess.run(['python3',str(adapter/'experimental/apply-fxo-lifetime-hooks.py'),
@@ -379,6 +422,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         sysio_manifest=json.loads((overlay/'sysio-continuation-manifest.json').read_text())
     watchdog_manifest = watchdog.apply(native_sdk, overlay) if private_watchdog else None
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
+    if cold_controller:
+        pairs += [(overlay/relative,'/'+relative) for relative in cold_targets]
+        pairs.append((adapter/'experimental/cold_controller.cpp','/emucap/emucap_rpcs3.cpp'))
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_root.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -499,6 +545,16 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 src.write_bytes(subprocess.check_output(['git','-C',str(native_sdk),'show','HEAD:rpcs3/Emu/'+rel]))
             pairs.append((src,'/Emu/'+rel))
         (overlay/'hle-command-roots.json').write_text(json.dumps({'recompiled_callers':roots,'out_of_line_definitions':'Cell/PPUThread.cpp'},indent=2))
+    if native_mcp:
+        # Root's NoWD companion reaches the canonical Root/Observe headers
+        # through the selected NoWD header. Compile its byte-identical body
+        # beside those same headers so quote lookup cannot load a second set.
+        canonical_root=headers/'native_root.cpp'
+        root_source=adapter/'experimental/native_root.cpp'
+        shutil.copyfile(root_source,canonical_root)
+        assert canonical_root.read_bytes()==root_source.read_bytes()
+        pairs=[(canonical_root if source==root_source else source,suffix)
+               for source,suffix in pairs]
     if private_watchdog:
         pairs = watchdog.route_pairs(pairs, overlay, headers)
     # Fingerprint every generated header and its overlay generator. No runtime
@@ -548,6 +604,10 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                     'emucap_rpcs3_lifecycle_state.cpp','PPUThread.cpp','SPUThread.cpp','sys_fs.cpp'})
         if private_nousb and syntax_sdk:
             sdk_names |= {Path(p).name for p in input_roots}|{name for name in nousb_plan['files'] if name.endswith('.cpp')}|{'emucap_rpcs3_pad_state.cpp'}
+        if native_mcp and '--assembled-mcp-sdk' in sys.argv:
+            sdk_names={'native_observe.cpp','native_root.cpp','native_boundary.cpp','native_replay.cpp','native_input_profile.cpp','emucap_rpcs3.cpp','cellPad.cpp'}
+            if cold_controller:
+                sdk_names |= {'cold_controller.cpp','native_rsx_turn.cpp',*(Path(p).name for p in cold_targets)}
         if syntax_sdk and source.name not in sdk_names:
             continue
         entry = next(row for row in commands if row['file'].endswith(suffix))
@@ -565,6 +625,14 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                                    (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'') + (b'fxo-hooks' if fxo_flag else b'') + (b'private-input' if input_flag else b'') + (b'raw-class-lease-v1' if raw_flag else b'') + (b'sysio-continuation-v1' if sysio_flag else b'')).hexdigest()
         if private_watchdog and watchdog.uses_selected_profile(source,headers):
             signature = hashlib.sha256(signature.encode()+b'watchdog-profile-layout-v1').hexdigest()
+        if native_mcp:
+            signature = hashlib.sha256(signature.encode()+b'native-mcp-root-publication-v1').hexdigest()
+            if cold_controller:
+                signature = hashlib.sha256(signature.encode()+b'native-cold-controller-v1').hexdigest()
+            if private_nousb:
+                signature = hashlib.sha256(signature.encode()+b'native-nousb-root-publication-v1').hexdigest()
+            if private_watchdog:
+                signature = hashlib.sha256(signature.encode()+b'native-nowd-root-publication-v1').hexdigest()
         reuse = False
         if output.exists() and metadata.exists():
             old = json.loads(metadata.read_text())
@@ -607,6 +675,11 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         if raw_flag: args.insert(1, '-DEMUCAP_RPCS3_RAW_SPU_LEASE=1')
         if sysio_flag: args.insert(1, '-DEMUCAP_RPCS3_SYSIO_CONTINUATION=1')
         if private_watchdog and watchdog.uses_selected_profile(source,headers): args.insert(1, '-DEMUCAP_RPCS3_WATCHDOG_PROFILE_LAYOUT=1')
+        if native_mcp:
+            args.insert(1,'-DEMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1=1')
+            if cold_controller: args.insert(1,'-DEMUCAP_RPCS3_COLD_CONTROLLER=1')
+            if private_nousb: args.insert(1,'-DEMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1=1')
+            if private_watchdog: args.insert(1,'-DEMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1=1')
         if syntax_sdk: args[1:1]=['-fsyntax-only','-O0','-fno-lto']
         print('SDK syntax' if syntax_sdk else 'compile isolated', source.name, flush=True)
         subprocess.run(args, cwd=entry['directory'], check=True)
@@ -614,6 +687,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             'source_sha256':digest(source),'object':str(output),**({'object_sha256':hashlib.sha256(output.read_bytes()).hexdigest()} if not syntax_sdk else {}),'reused':False,'signature':signature,
             'command':[word.replace(str(overlay),'$PRIVATE_OVERLAY') for word in args]})
         if syntax_sdk:
+            if record_build:archive_compiler_record(private_records[-1],source,index)
             sdk_checked.append(source.name)
             continue
         assert output.stat().st_size > 0
@@ -800,11 +874,21 @@ if record_build and private_evidence:
             ('emucap_rpcs3_sysio_continuation.h','emucap_rpcs3_sysio_continuation.cpp')]
     if private_watchdog:
         selected_sources += watchdog.source_inputs()
+    if native_mcp:
+        selected_sources += [p for folder in ('experimental','host')
+            for p in (adapter/folder).rglob('*')
+            if p.is_file() and '__pycache__' not in p.parts]
     source_inputs={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
         for p in selected_sources}
     receipt={'sysio_continuation':sysio_continuation,'schema':1,'private_input':private_input,'raw_spu_lease':raw_spu,'runtime_abi':runtime_marker if private_input else 'raw-spu-class-lease-v1','sdk_only':syntax_sdk,
              'admission_supported':False,'source_sha256':source_inputs,'generated_sha256':generated,
              'native_callers':input_roots,'compiler_records':private_records}
+    if native_mcp:
+        receipt.update(native_mcp_selected=True,compiled_native_mcp=not syntax_sdk,
+            cold_controller_selected=cold_controller,
+            compiled_cold_controller=cold_controller and not syntax_sdk,
+            cold_controller_runtime_requirement='development-ready-v1',
+            mcp_native_runtime_proven=False,full_kernel_devices=False)
     if private_nousb:
         receipt['private_nousb']=True
         receipt['private_nousb_defining_units']=nousb_plan['native_units']
