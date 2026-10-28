@@ -10,6 +10,101 @@ import ast
 import sys
 import hashlib
 
+NOUSB_ABI='emucap-private-input-before-backup-nousb-v1'
+NOUSB_DEFAULT_ABI='emucap-private-input-before-backup-v1'
+NOUSB_REQUIRED=['--private-input','--static-profile','--own-fields','--hle-vblank','--rsx-turns','--fxo-lifetime']
+NOUSB_NATIVE_UNITS=['rpcs3/Emu/System.cpp','rpcs3/Emu/Cell/lv2/sys_usbd.cpp',
+    'rpcs3/Emu/Cell/lv2/lv2.cpp','rpcs3/Emu/Cell/Modules/cellUsbd.cpp','rpcs3/Emu/Cell/Modules/cellUsbpspcm.cpp']
+NOUSB_FILES=['native_input_profile.h','native_input_profile.cpp','private_input_config_v1.h',
+    'private_input_config_v1.cpp','private_nousb.h','private_nousb.cpp','private_nousb_state.h',
+    'native_nousb_profile.h','native_nousb_profile.cpp']
+def private_nousb_plan(argv,artifact_root):
+    # This runs BEFORE SDK reads, evidence/cache mkdir, recipes or compilers.
+    disabled={'enabled':False,'runtime_abi':NOUSB_DEFAULT_ABI,'files':{},'recipes':[],
+        'native_units':[],'required_flags':[],'native_build_or_run':False}
+    if '--private-nousb' not in argv:return disabled
+    missing=[flag for flag in NOUSB_REQUIRED if flag not in argv]
+    if missing:raise ValueError('NoUSB requires explicit existing profile flags: '+','.join(missing))
+    if '--link' in argv and any(flag in argv for flag in ('--identity-sdk','--lifecycle-sdk','--private-input-sdk','--raw-spu-sdk','--sysio-sdk')):
+        raise ValueError('NoUSB SDK-only selection cannot link')
+    evidence_flags=[flag for flag in ('--private-input-evidence','--raw-spu-evidence') if flag in argv]
+    if len(evidence_flags)>1:raise ValueError('NoUSB requires one explicit provenance directory')
+    for flag in evidence_flags:
+        index=argv.index(flag)+1
+        if index>=len(argv) or argv[index].startswith('--'):raise ValueError('NoUSB provenance directory missing')
+    if '--link' in argv and not any(flag in argv for flag in ('--private-input-evidence','--raw-spu-evidence')):
+        raise ValueError('NoUSB link requires an explicit compiler provenance directory')
+    if any(flag in argv for flag in ('--fixture','--timer-proof','--vblank-proof','--timer-fixture')):
+        raise ValueError('NoUSB builder is compile/binding only; a reviewed explicit-mode driver is required')
+    artifact_root=Path(artifact_root)
+    experimental=artifact_root/'emucap/adapters/rpcs3/experimental'
+    files={}
+    for name in NOUSB_FILES:
+        path=experimental/('private_nousb_input' if name in {'native_input_profile.h','native_input_profile.cpp'} else '')/name
+        if not path.is_file():raise ValueError('NoUSB Main source missing: '+name)
+        files[name]={'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
+    guest=experimental/'apply-private-nousb-guest-hooks.py'
+    birth=experimental/'apply-private-nousb-birth-hooks.py'
+    inputs=[Path(record['path']) for record in files.values()]+[birth,guest,experimental/'private_nousb_native.inc',experimental/'private-input-profile-exec.py']
+    if any(not p.is_file() for p in inputs):raise ValueError('NoUSB Main source closure incomplete')
+    return {'enabled':True,'runtime_abi':NOUSB_ABI,'files':files,'required_flags':NOUSB_REQUIRED,
+        'recipes':[str(birth),str(guest)],'native_units':NOUSB_NATIVE_UNITS,
+        'guest_recipe_sha256':hashlib.sha256(guest.read_bytes()).hexdigest(),
+        'birth_freeze_sha256':'428bd747062241cc63a3066adb7695f5d26f05bd683986a17ad735630fa5ef10',
+        'system_seed_sha256':'fc4811472eb12f796f0b66239106f691d5df842c539e70b9c6cec1d5a0912f27',
+        'source_inputs':[str(p) for p in inputs],
+        'native_build_or_run':False,'runtime_mode_requires_explicit_wrapper':'digital-nousb-v1','admission_supported':False}
+
+def stage_private_nousb(plan,headers):
+    if not plan['enabled']:return {}
+    prepared={}
+    for name,record in plan['files'].items():
+        raw=Path(record['path']).read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=record['sha256']:raise ValueError('NoUSB source changed before staging: '+name)
+        prepared[name]=raw
+    headers.mkdir(parents=True,exist_ok=True)
+    for name,raw in prepared.items():(headers/name).write_bytes(raw)
+    return {name:headers/name for name in prepared}
+def private_nousb_source(plan,adapter,name):
+    return Path(plan['files'][name]['path']) if plan['enabled'] and name in plan['files'] else adapter/'experimental'/name
+def private_nousb_alias(plan,adapter,name):
+    if plan['enabled'] and name in plan['files']:return Path(plan['files'][name]['path'])
+    return adapter/('experimental' if name.startswith('native_') or name in
+        {'raw_spu_lease.h','sysio_continuation.h','sysio_publication.h','private_nousb.h'} else 'host')/name
+def seed_private_nousb_system(plan,native_sdk,overlay):
+    if not plan['enabled']:return
+    relative=Path('rpcs3/Emu/System.cpp');target=overlay/relative
+    if target.exists():return # NEVER replace earlier baseline/native/Root hooks.
+    raw=(native_sdk/relative).read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=plan['system_seed_sha256']:raise ValueError('NoUSB working System seed changed')
+    target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(raw)
+def private_nousb_binding(plan,binding):
+    result=dict(binding)
+    if not plan['enabled']:return result
+    if (result.get('private_input') is not True or result.get('sdk_only') is not False or
+        result.get('admission_supported') is not False or result.get('runtime_abi')!=plan['runtime_abi']):
+        raise ValueError('NoUSB compiled binding requires its private-input ABI and false admission')
+    result['private_nousb']=True
+    result['private_nousb_birth_freeze_sha256']=plan['birth_freeze_sha256']
+    result['private_nousb_guest_recipe_sha256']=plan['guest_recipe_sha256']
+    return result
+def require_private_nousb_abi(plan,symbols):
+    if not plan['enabled']:return
+    for name in ('emucap_private_input_abi_v1','emucap_private_nousb_abi_v1'):
+        rows=[r.split() for r in symbols.splitlines() if len(r.split())>=3 and r.split()[-1]==name]
+        if len(rows)!=1 or rows[0][-2]!='T':raise ValueError('NoUSB ABI needs exactly one strong T: '+name)
+def require_private_nousb_units(plan,records,effective):
+    if not plan['enabled']:return
+    expected=[Path(p).name for p in plan['native_units']]+[n for n in plan['files'] if n.endswith('.cpp')]
+    for name in expected:
+        rows=[r for r in records if Path(r['source']).name==name]
+        if (len(rows)!=1 or name not in effective or not rows[0].get('object_sha256') or
+            rows[0]['source_sha256']!=hashlib.sha256(effective[name].read_bytes()).hexdigest()):
+            raise ValueError('NoUSB defining TU missing/duplicate or effective body changed: '+name)
+nousb_plan = private_nousb_plan(sys.argv[1:],Path(__file__).resolve().parents[4])
+private_nousb = nousb_plan['enabled']
+if '--private-nousb-preflight' in sys.argv:
+    print(json.dumps(nousb_plan,sort_keys=True));raise SystemExit(0)
 root = Path('/home/helena/dev/helworks-emu')
 adapter = root / 'emucap/adapters/rpcs3'
 native_sdk = (adapter / 'work/rpcs3').resolve()
@@ -39,7 +134,7 @@ if '--raw-spu-evidence' in sys.argv:
 assert not sysio_continuation or sysio_sdk or private_evidence, 'linked SysIO requires explicit compiler provenance directory'
 if private_evidence:private_evidence.mkdir(parents=True,exist_ok=False)
 private_records=[]
-runtime_marker='emucap-private-input-before-backup-v1'
+runtime_marker=nousb_plan['runtime_abi']
 syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk or sysio_sdk
 assert not syntax_sdk or '--link' not in sys.argv, 'SDK mode cannot link/run Native'
 if not syntax_sdk and not record_build:
@@ -117,6 +212,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # Layer the independently reviewed baseline (including Galileo's zombie
     # wait) in temporary files; the active cached native inputs are never reset.
     subprocess.run(['python3', str(baseline)], cwd=overlay, check=True)
+    seed_private_nousb_system(nousb_plan,native_sdk,overlay)
     # Patched baseline headers are already present in the active immutable
     # include tree. Keep the baseline renderer extension for the pure device
     # overlay, with native relative-include fallback directories below.
@@ -181,6 +277,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     shutil.copy2(root / 'emucap/adapters/_common/emucap_producer.h', headers / 'emucap_producer.h')
     for name in ('emucap_rpcs3_cpu.h', 'emucap_rpcs3_memory.h', 'emucap_rpcs3_kernel.h', 'emucap_rpcs3_rsx.h'):
         shutil.copy2(adapter / 'host' / name, headers / name)
+    nousb_staged=stage_private_nousb(nousb_plan,headers)
     if '--trace-scheduler' in sys.argv:
         subprocess.run(['python3', str(adapter / 'experimental/apply-scheduler-trace-hooks.py'), str(overlay)], check=True)
     hooks.apply(overlay)
@@ -246,8 +343,12 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         raw_manifest=json.loads((overlay/'rpcs3/raw-spu-lease-manifest.json').read_text())
     input_manifest=None
     if private_input:
-        subprocess.run(['python3',str(adapter/'experimental/apply-native-input-hooks.py'),
-                        str(native_sdk),str(overlay)],check=True)
+        if private_nousb:
+            for recipe in nousb_plan['recipes']:
+                subprocess.run(['python3',recipe,str(native_sdk),str(overlay)],check=True)
+        else:
+            subprocess.run(['python3',str(adapter/'experimental/apply-native-input-hooks.py'),
+                            str(native_sdk),str(overlay)],check=True)
         input_manifest=json.loads((overlay/'private-input-manifest.json').read_text())
         if private_evidence:
             for name in (*input_manifest['source_sha256'], 'private-input-manifest.json',
@@ -295,8 +396,11 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                 shutil.copyfile(effective,destination)
     input_roots=[]
     if private_input:
-        pairs += [(adapter/'experimental'/name,'/emucap/emucap_rpcs3.cpp')
+        pairs += [((nousb_staged[name] if private_nousb else adapter/'experimental'/name),'/emucap/emucap_rpcs3.cpp')
                   for name in ('native_input_profile.cpp','private_input_config_v1.cpp')]
+        if private_nousb:
+            pairs += [(nousb_staged[name],'/emucap/emucap_rpcs3.cpp')
+                      for name in ('native_nousb_profile.cpp','private_nousb.cpp')]
         pairs.append((adapter/'host/emucap_rpcs3_pad_state.cpp','/emucap/emucap_rpcs3.cpp'))
         input_roots=[relative for relative in input_manifest['source_sha256'] if relative.endswith('.cpp')]
         # These inline guards need actual callers recompiled as well as their
@@ -306,7 +410,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         for original in (native_sdk/'rpcs3').rglob('*.cpp'):
             if re.search(r'\bpad::(?:set_enabled|reset|SetIntercepted)\s*\(',original.read_text(errors='replace')):
                 inline_callers.append(str(original.relative_to(native_sdk)))
-        input_roots=sorted(set(input_roots+inline_callers))
+        input_roots=sorted(set(input_roots+inline_callers+(nousb_plan['native_units'] if private_nousb else [])))
         for relative in input_roots:
             unit=overlay/relative
             if not unit.exists():
@@ -395,6 +499,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     # affect unrelated include resolution. Its actual users remain dependency
     # hashed; preserve the existing cache key for TUs which never include it.
     stable_names=[p for p in generated if Path(p).suffix in ('.h','.hpp') and not p.endswith(('/native_hle_commands.h','/native_rsx_turn.h','/native_root.h','/native_fxo_lifetime.h','/raw_spu_lease.h','/sysio_continuation.h','/sysio_publication.h'))]
+    if private_nousb:
+        stable_names=[p for p in stable_names if not p.endswith(('/native_nousb_profile.h','/private_nousb.h','/private_nousb_state.h','/private_input_config_v1.h'))]
     overlay_signature = b'native-overlay-v4-private-quote-first' + json.dumps(sorted(stable_names)).encode()
     # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
     # its final composed source once, never duplicate the same object at link.
@@ -421,6 +527,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                     'cellNetCtl.cpp','nv4097.cpp'} if identity_sdk else
                    {'native_observe.cpp','native_root.cpp','native_lifecycle.cpp',
                     'emucap_rpcs3_lifecycle_state.cpp','PPUThread.cpp','SPUThread.cpp','sys_fs.cpp'})
+        if private_nousb and syntax_sdk:
+            sdk_names |= {Path(p).name for p in input_roots}|{name for name in nousb_plan['files'] if name.endswith('.cpp')}|{'emucap_rpcs3_pad_state.cpp'}
         if syntax_sdk and source.name not in sdk_names:
             continue
         entry = next(row for row in commands if row['file'].endswith(suffix))
@@ -500,7 +608,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                     continue  # Generated-only: already in overlay_headers, never a Host Source alias.
                 if path.suffix == '.h' and path.parent == headers:
                     actual = (root / 'emucap/adapters/_common' / path.name if path.name == 'emucap_producer.h'
-                              else adapter / ('experimental' if path.name.startswith('native_') or path.name in {'raw_spu_lease.h','sysio_continuation.h','sysio_publication.h','private_nousb.h'} else 'host') / path.name)
+                              else private_nousb_alias(nousb_plan,adapter,path.name))
                     # Base Source and effective overlay can differ after the
                     # intentional include flattening. Track BOTH hashes:
                     # overlays_used above owns the bytes actually compiled.
@@ -519,6 +627,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         if record_build:archive_compiler_record(private_records[-1],source,index)
         objects.append(str(output))
     if '--link' in sys.argv:
+        require_private_nousb_units(nousb_plan,private_records,{source.name:source for source,_ in pairs})
         raw_object_symbols=[]
         nm=shutil.which('llvm-nm-21') or shutil.which('llvm-nm')
         if raw_spu:
@@ -582,6 +691,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             symbols=subprocess.check_output([shutil.which('llvm-nm-21') or shutil.which('llvm-nm'),'--defined-only',str(binary)],text=True)
             assert any(line.split()[-1]=='emucap_private_input_abi_v1' for line in symbols.splitlines()),'missing actual Native private input ABI definition'
             assert runtime_marker.encode() in binary.read_bytes()
+            require_private_nousb_abi(nousb_plan,symbols)
             if private_evidence:
                 (private_evidence/'private-input-abi-symbol.txt').write_text(''.join(line+'\n' for line in symbols.splitlines() if line.split()[-1]=='emucap_private_input_abi_v1'))
                 (private_evidence/'link-command.json').write_text(json.dumps(link,indent=2)+'\n')
@@ -639,9 +749,11 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                  'events': first['vblank_events'], 'clock': first['vblank_logical_rate']}, indent=2))
             print('actual native RSX VBlank 60Hz events/driver timestamps identical across fresh processes', flush=True)
 if record_build and private_evidence:
-    selected_sources=([Path(__file__),adapter/'experimental/native_input_profile.h',adapter/'experimental/native_input_profile.cpp',
-                  adapter/'experimental/private_input_config_v1.h',adapter/'experimental/private_input_config_v1.cpp',
-                  adapter/'experimental/apply-native-input-hooks.py',adapter/'host/emucap_rpcs3_pad_state.h',adapter/'host/emucap_rpcs3_pad_state.cpp'] if private_input else [])
+    selected_sources=([Path(__file__),*(private_nousb_source(nousb_plan,adapter,name) for name in
+                  ('native_input_profile.h','native_input_profile.cpp','private_input_config_v1.h','private_input_config_v1.cpp')),
+                  (Path(nousb_plan['recipes'][0]).with_name('apply-native-input-hooks.py') if private_nousb else adapter/'experimental/apply-native-input-hooks.py'),
+                  adapter/'host/emucap_rpcs3_pad_state.h',adapter/'host/emucap_rpcs3_pad_state.cpp'] if private_input else [])
+    if private_nousb:selected_sources += [Path(p) for p in nousb_plan['source_inputs']]
     if raw_spu:
         selected_sources += [Path(__file__),*(adapter/'experimental'/p for p in (
             'native_root.h','native_root.cpp','native_observe.h','native_observe.cpp',
@@ -659,6 +771,11 @@ if record_build and private_evidence:
     receipt={'sysio_continuation':sysio_continuation,'schema':1,'private_input':private_input,'raw_spu_lease':raw_spu,'runtime_abi':runtime_marker if private_input else 'raw-spu-class-lease-v1','sdk_only':syntax_sdk,
              'admission_supported':False,'source_sha256':source_inputs,'generated_sha256':generated,
              'native_callers':input_roots,'compiler_records':private_records}
+    if private_nousb:
+        receipt['private_nousb']=True
+        receipt['private_nousb_defining_units']=nousb_plan['native_units']
+        receipt['private_nousb_birth_freeze_sha256']=nousb_plan['birth_freeze_sha256']
+        receipt['private_nousb_guest_recipe_sha256']=nousb_plan['guest_recipe_sha256']
     if sysio_continuation:
         receipt['sysio_overlay']=sysio_manifest
         receipt['sysio_defining_units']=['rpcs3/Emu/Cell/Modules/sys_io_.cpp','rpcs3/Emu/Cell/lv2/sys_event.cpp','rpcs3/Emu/Cell/lv2/sys_ppu_thread.cpp',
@@ -681,6 +798,7 @@ if record_build and private_evidence:
     manifest_path.write_text(json.dumps(receipt,sort_keys=True,indent=2)+'\n')
     if '--link' in sys.argv:
         binding={key:receipt[key] for key in ('schema','private_input','runtime_abi','sdk_only','admission_supported','binary_sha256','source_sha256')}
+        binding=private_nousb_binding(nousb_plan,binding)
         binding['compiler_input_manifest_sha256']=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
         if sysio_continuation:
             # Only reached after a successful executable link with no-undefined.

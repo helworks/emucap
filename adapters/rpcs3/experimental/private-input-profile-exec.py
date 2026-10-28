@@ -9,6 +9,15 @@ from pathlib import Path
 import argparse,hashlib,json,os,re,secrets,stat,sys
 
 PROFILE='digital-v1'
+NOUSB_PROFILE='digital-nousb-v1'
+MODE_ENV='EMUCAP_RPCS3_PRIVATE_INPUT_MODE'
+PROFILES=(PROFILE,NOUSB_PROFILE)
+def runtime_abi(profile):
+    if profile not in PROFILES:raise ValueError('unknown private input mode')
+    return 'emucap-private-input-before-backup-nousb-v1' if profile==NOUSB_PROFILE else 'emucap-private-input-before-backup-v1'
+def selector_abi(profile):
+    if profile not in PROFILES:raise ValueError('unknown private input mode')
+    return 'before-backup-static-seal-nousb-v1' if profile==NOUSB_PROFILE else 'before-backup-and-static-seal-v1'
 LIMIT=1024*1024
 IO={'Keyboard':'"Null"','Mouse':'"Null"','Move':'"Null"','Mouse-based gyro enabled':'false'}
 # Virtual console identity: ASCII EMUCAP-INPUT-001, 16 nonzero bytes. Selected
@@ -37,7 +46,7 @@ def _directory(path):
         if parent not in (Path('/tmp'),Path('/var')) and parent.is_symlink():
             raise ValueError('generation root/ancestor alias')
     root=path.resolve(strict=True)
-    sdk=Path(__file__).resolve().parent.parent/'work'
+    sdk=Path(__file__).resolve().parents[4]/'emucap/adapters/rpcs3/work'
     if root==sdk or root.is_relative_to(sdk) or sdk.is_relative_to(root):
         raise ValueError('generation must be separate from source/cache')
     fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
@@ -113,7 +122,8 @@ def _select_main(raw):
     additions=''.join(f'  {key}: {value}\n' for key,value in IDENTITY.items() if key not in seen)
     return ''.join(lines[:end]).encode()+additions.encode()+''.join(lines[end:]).encode()
 
-def prepare(argv,generation):
+def prepare(argv,generation,profile=PROFILE):
+    if profile not in PROFILES:raise ValueError('unknown private input mode')
     argv=list(argv)
     if argv.count('--config')!=1 or any(arg.startswith('--config=') for arg in argv):
         raise ValueError('exactly one generated --config required')
@@ -131,10 +141,10 @@ def prepare(argv,generation):
         childfd=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd);bundle=root/name
         payload={'emucap-rpcs3.yml':selected,'input-config.yml':INPUT_BYTES,'io-policy.yml':IO_BYTES}
         argv[index]=str(bundle/'emucap-rpcs3.yml')
-        manifest={'schema':1,'profile':PROFILE,'generation':str(root),'bundle':str(bundle),
+        manifest={'schema':1,'profile':profile,'generation':str(root),'bundle':str(bundle),
             'original_config_sha256':digest(raw),'argv':argv,
             'files':{key:{'sha256':digest(value),'length':len(value)} for key,value in payload.items()},
-            'selector_abi':'before-backup-and-static-seal-v1','source_wired':False,
+            'selector_abi':selector_abi(profile),'source_wired':False,
             'native_bootstrap_proven':False,'admission_supported':False}
         payload['manifest.json']=(json.dumps(manifest,sort_keys=True,indent=2)+'\n').encode()
         if _read_at(fd,relative)!=raw:raise ValueError('generated source config changed before freeze')
@@ -145,7 +155,7 @@ def prepare(argv,generation):
         if (identity.st_dev,identity.st_ino)!=(current.st_dev,current.st_ino):raise ValueError('generation identity changed')
         verify(bundle)
         return {'bundle':str(bundle),'argv':argv,'environment':{
-            'EMUCAP_RPCS3_PRIVATE_INPUT':PROFILE,
+            'EMUCAP_RPCS3_PRIVATE_INPUT':profile,
             'EMUCAP_RPCS3_PRIVATE_INPUT_MANIFEST':str(bundle/'manifest.json')}}
     except BaseException:
         if childfd is not None:
@@ -165,11 +175,11 @@ def verify(bundle):
         manifest=json.loads(_read_at(fd,'manifest.json'),object_pairs_hook=_unique)
         expected={'schema','profile','generation','bundle','original_config_sha256','argv','files','selector_abi',
                   'source_wired','native_bootstrap_proven','admission_supported'}
-        if set(manifest)!=expected or manifest['schema']!=1 or manifest['profile']!=PROFILE:
+        if set(manifest)!=expected or manifest['schema']!=1 or manifest['profile'] not in PROFILES:
             raise ValueError('unknown input manifest')
         if manifest['bundle']!=str(bundle) or Path(manifest['generation'])!=bundle.parent:
             raise ValueError('generation/bundle identity mismatch')
-        if manifest['selector_abi']!='before-backup-and-static-seal-v1' or any(
+        if manifest['selector_abi']!=selector_abi(manifest['profile']) or any(
             manifest[key] is not False for key in ('source_wired','native_bootstrap_proven','admission_supported')):
             raise ValueError('unproven Native capability in preparation manifest')
         if set(manifest['files'])!=set(FILES):raise ValueError('missing/unknown input files')
@@ -199,7 +209,8 @@ def execute(bundle,executable,expected_sha=None,binding=None,binding_sha=None):
     proof=json.loads(proof_raw,object_pairs_hook=_unique)
     if (digest(proof_raw)!=binding_sha or proof.get('schema')!=1 or proof.get('private_input') is not True or
         proof.get('sdk_only') is not False or proof.get('admission_supported') is not False or
-        proof.get('runtime_abi')!='emucap-private-input-before-backup-v1' or proof.get('binary_sha256')!=expected_sha):
+        proof.get('runtime_abi')!=runtime_abi(manifest['profile']) or
+        (manifest['profile']==NOUSB_PROFILE and proof.get('private_nousb') is not True) or proof.get('binary_sha256')!=expected_sha):
         raise ValueError('missing/divergent compiled private input binding')
     executable=Path(executable).absolute()
     fd=os.open(executable,os.O_RDONLY|os.O_NOFOLLOW)
@@ -210,7 +221,7 @@ def execute(bundle,executable,expected_sha=None,binding=None,binding_sha=None):
         with os.fdopen(os.dup(fd),'rb') as stream:actual=hashlib.file_digest(stream,'sha256').hexdigest()
         if actual!=expected_sha:raise ValueError('Native executable differs from compiled binding')
         os.lseek(fd,0,os.SEEK_SET)
-        environment=dict(os.environ,EMUCAP_RPCS3_PRIVATE_INPUT=PROFILE,
+        environment=dict(os.environ,EMUCAP_RPCS3_PRIVATE_INPUT=manifest['profile'],
             EMUCAP_RPCS3_PRIVATE_INPUT_MANIFEST=str(Path(bundle).absolute()/'manifest.json'))
         # Execute the verified open object, avoiding a path replacement between
         # hashing and exec. Linux Native is the selected runtime target.
@@ -220,13 +231,14 @@ def execute(bundle,executable,expected_sha=None,binding=None,binding_sha=None):
 
 if __name__=='__main__':
     if len(sys.argv)>1 and sys.argv[1] not in ('prepare','verify'):
-        staged=prepare(sys.argv[1:],os.environ['EMUCAP_GENERATION_HOME'])
+        staged=prepare(sys.argv[1:],os.environ['EMUCAP_GENERATION_HOME'],os.environ.get(MODE_ENV,PROFILE))
         execute(staged['bundle'],os.environ['EMUCAP_RPCS3_PRIVATE_INPUT_NATIVE_EXE'],
             os.environ['EMUCAP_RPCS3_PRIVATE_INPUT_NATIVE_SHA256'],
             os.environ['EMUCAP_RPCS3_PRIVATE_INPUT_BINDING'],os.environ['EMUCAP_RPCS3_PRIVATE_INPUT_BINDING_SHA256'])
         raise SystemExit('Native fd exec unexpectedly returned')
     parser=argparse.ArgumentParser();parser.add_argument('mode',choices=('prepare','verify'))
+    parser.add_argument('--profile',choices=PROFILES,default=PROFILE)
     parser.add_argument('path',type=Path);parser.add_argument('native_argv',nargs=argparse.REMAINDER)
     args=parser.parse_args()
-    result=prepare(args.native_argv[1:] if args.native_argv[:1]==['--'] else args.native_argv,args.path) if args.mode=='prepare' else verify(args.path)
+    result=prepare(args.native_argv[1:] if args.native_argv[:1]==['--'] else args.native_argv,args.path,args.profile) if args.mode=='prepare' else verify(args.path)
     print(json.dumps(result,indent=2))
