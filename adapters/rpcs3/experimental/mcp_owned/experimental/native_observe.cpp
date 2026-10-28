@@ -5,6 +5,9 @@
 #include "native_observe.h"
 #include "native_mcp_input.h"
 #include "native_root.h"
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+#include "native_class_collection.h"
+#endif
 #ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
 #include "native_nousb_publication.h"
 #endif
@@ -235,6 +238,30 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
 #ifdef EMUCAP_RPCS3_RAW_SPU_LEASE
   if(identity_cut)raw_frame.emplace(*identity_cut,result,frozen,
       [&](std::string& why){return guard.actual(why);});
+#endif
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+  // Lifetime: both class frames die before Raw/cut/IDM/Reader, after all IO.
+  std::optional<native_class_collection::USBFrame> usb_collecting;
+  std::optional<native_class_collection::WDFrame> wd_collecting;
+  const auto class_physical=[&](std::string& why){
+    if(!identity_cut||!identity_cut->actual(result.identity_origin,why)||!input_read.actual(why))return false;
+#ifdef EMUCAP_RPCS3_RAW_SPU_LEASE
+    if(raw_frame&&!raw_frame->actual(why))return false;
+#endif
+    return guard.actual(why);
+  };
+  if(private_nousb::guest_unavailable_v1()) {
+    if(!identity_cut||!identity_cut->actual(result.identity_origin,error))return false;
+    usb_collecting.emplace(*identity_cut,result,guard,frozen,class_physical);
+    if(!usb_collecting->acquire(error))return false;
+  }
+  if(private_watchdog::guest_unavailable_v1()) {
+    if(!identity_cut||!identity_cut->actual(result.identity_origin,error))return false;
+    wd_collecting.emplace(*identity_cut,result,guard,frozen,class_physical);
+    if(!wd_collecting->acquire(error))return false;
+  }
+  native_class_collection::Frames collected(usb_collecting?&*usb_collecting:nullptr,wd_collecting?&*wd_collecting:nullptr);
+  if(!collected.selected(error))return false;
 #endif
   Hash ram;
   ram.text("rpcs3-full-allocated-vm-v1");
@@ -572,6 +599,11 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
       result.semantic_trace.emplace_back("npdrm_keys.private_words_count", private_keys.words.size());
       result.semantic_trace.emplace_back("npdrm_keys.private_digest", private_digest.value);
     } else append_error(error);
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+    // Schema + ALL actual class fields enter semantic bytes before this seal.
+    if(usb_collecting&&!usb_collecting->append(kernel_words,result.semantic_trace,error))return false;
+    if(wd_collecting&&!wd_collecting->append(kernel_words,result.semantic_trace,error))return false;
+#endif
     result.kernel_subset = kernel_words.value;
     std::sort(present.begin(), present.end()); std::sort(known.begin(), known.end());
     std::set_difference(present.begin(), present.end(), known.begin(), known.end(), std::back_inserter(result.unsupported_lv2_ids));
@@ -622,6 +654,10 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
     result.device_error += error;
   }
   if (!frozen()) { error = "native observation invalidated by cancellation/resume"; return false; }
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+  if(usb_collecting&&!usb_collecting->prepare_complete(error))return false;
+  if(wd_collecting&&!wd_collecting->prepare_complete(error))return false;
+#endif
   // PRE the actual collector's source completion assignment, including Raw OFF.
   if(!guard.actual(error)||!input_read.actual(error))return false;
   native_lifecycle::NativeRawFrame* raw_publication=nullptr;
@@ -634,6 +670,11 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
     result.capture_complete=true;
   // RawFrame.complete owns its assignment with its own actual-before-store.
   // NO callback between that assignment and this exact companion transition.
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+  // Callback-free acknowledgement adjacent to the actual owner store above.
+  if(usb_collecting&&!usb_collecting->owner_completed(error))return false;
+  if(wd_collecting&&!wd_collecting->owner_completed(error))return false;
+#endif
   if(!input_read.owner_completed(error))return false;
 #ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
   // Companion only AFTER the owner completed the capture envelope above.
@@ -653,7 +694,11 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
   // New class companion joins the SAME already-complete capture. No source
   // mode/restamp or Native resource initialization is permitted here.
   std::optional<private_nousb::Publication> nousb_publication;
-  if(private_nousb::guest_unavailable_v1()){
+  if(
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+     false&&
+#endif
+     private_nousb::guest_unavailable_v1()){
     if(!identity_cut||!identity_cut->actual(result.identity_origin,error))return false;
     nousb_publication.emplace(*identity_cut,result,frozen,guard,[&](std::string& why){
       if(!identity_cut->actual(result.identity_origin,why)||!input_read.actual(why))return false;
@@ -670,7 +715,11 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
   }
 #endif
 #ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
-  if(private_watchdog::guest_unavailable_v1()){
+  if(
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+     false&&
+#endif
+     private_watchdog::guest_unavailable_v1()){
     if(!identity_cut||!identity_cut->actual(result.identity_origin,error))return false;
     nowd_publication.emplace(*identity_cut,result,guard);
     const auto snapshot_current=[&]{
@@ -692,7 +741,11 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
   }
 #endif
   native_root::Status root_status;
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+  if (!native_root::capture_collected(generation,frozen,result,root_status,error,collected,
+#else
   if (!native_root::capture(generation,frozen,result,root_status,error,
+#endif
                            identity_cut?&*identity_cut:nullptr,raw_publication)) return false;
   if(const char* test=std::getenv("EMUCAP_RPCS3_ROOT_PROVENANCE_TEST");
      test&&std::strcmp(test,"stale-generation-v1")==0) {
@@ -708,7 +761,11 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
       error="MCP Root publication requires the retained input companion";return false;
     }
 #endif
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+    if(!native_root::write_trace_collected(collected,root_status,position.tick,position.actor,position.sequence,path,error,raw_publication
+#else
     if(!native_root::write_trace(root_status,position.tick,position.actor,position.sequence,path,error,raw_publication
+#endif
 #ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
       ,sysio_publication.get()
 #elif defined(EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1)
@@ -749,6 +806,10 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
     }else
 #endif
     if(!complete_usb_hold(error))return false;
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+    if(!collected.check([&]{return complete_other_holds();},error))return false;
+    if(!collected.bound(root_status.generation,root_status.capture_serial,root_status.collected_payloads,error))return false;
+#endif
   }
 
 #ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
@@ -766,6 +827,13 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
     // the file was committed. Class mutex/cut still remain in this frame.
     if(!raw_publication->actual(error))return false;
   }
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+  else if(usb_collecting||wd_collecting){
+    // A collecting class frame is the live companion in this mode. Keep the
+    // post-commit tail physical even when Raw and MCP input are absent.
+    if(!guard.actual(error)||!input_read.actual(error)||!collected.actual(error))return false;
+  }
+#endif
 #ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
   else if(nousb_publication){
     // Callback-free AFTER the file commit. The class lease still lives here.
@@ -780,6 +848,10 @@ bool capture_ram_cpu_inventory(const std::function<bool()>& original_frozen,uint
   else if(native_mcp_input::requested()) {
     if(!guard.actual(error)||!input_read.actual(error))return false;
   } else if(!frozen()){error="native observation invalidated during Root diagnostic publication";return false;}
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+  // Callback-free after commit; actual ClassLease/caller/cut still retained.
+  if(!collected.actual(error))return false;
+#endif
   if(!input_read.publish(input_observation,error))return false;
   output = std::move(result);
   error.clear();

@@ -7,6 +7,8 @@
 #include <vector>
 #include <thread>
 #include "native_observe.h"
+#include "class_collection.h"
+namespace emucap_rpcs3::native_class_collection {class Frames;}
 #include "native_fxo_lifetime.h"
 #include "emucap_rpcs3_diagnostic_identity.h"
 class reader_lock;
@@ -98,6 +100,7 @@ struct Status {
   bool attempted=false, admitted=false;
   bool exact_identity_diagnostics=false;
   std::vector<Family> families;
+  std::vector<class_collection::Payload> collected_payloads;
   std::vector<lifecycle_state::FamilyCapture> lifecycle_status;
   std::vector<std::string> missing_contracts;
   std::vector<std::string> verified_provenance_negatives;
@@ -216,6 +219,27 @@ bool write_trace(const Status&,uint64_t tick,uint64_t actor,uint64_t sequence,
                  ,nowd_publication::Companion* nowd=nullptr
 #endif
 );
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+bool capture_collected(uint64_t,const std::function<bool()>&,const observe::Partial&,Status&,std::string&,
+    native_class_collection::Frames&,const NativeIdentityCut*,native_lifecycle::RawFrame<NativeIdentityCut>*);
+bool write_trace_collected(native_class_collection::Frames&,const Status&,uint64_t tick,uint64_t actor,uint64_t sequence,
+                 const std::string& path,std::string& error,
+                 native_lifecycle::RawFrame<NativeIdentityCut>* raw_frame=nullptr
+#if defined(EMUCAP_RPCS3_SYSIO_CONTINUATION) || defined(EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1)
+                 ,sysio_native::Publication* sysio=nullptr
+#endif
+#ifdef EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1
+                 ,native_mcp_input::CaptureRead* input=nullptr
+                 ,const std::function<bool(std::string&)>& physical={}
+#endif
+#ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
+                 ,private_nousb::Publication* nousb=nullptr
+#endif
+#ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
+                 ,nowd_publication::Companion* nowd=nullptr
+#endif
+);
+#endif
 // Explicit private Native diagnostic: exercise the real consumer under a valid
 // held boundary with stale/incomplete origin metadata. No Guest mutation.
 bool test_provenance_rejections(uint64_t,const std::function<bool()>&,

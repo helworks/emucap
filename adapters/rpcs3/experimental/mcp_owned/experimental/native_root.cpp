@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "stdafx.h"
 #include "native_root.h"
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+#include "native_class_collection.h"
+#endif
 #include "native_observe.h"
 #include "native_lifecycle.h"
 #ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
@@ -224,7 +227,7 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   if(!guard.check(error))return false;
   output=std::move(result);error.clear();return true;
 }
-bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequence,
+static bool write_trace_impl(native_class_collection::Frames* collected,const Status& status,uint64_t tick,uint64_t actor,uint64_t sequence,
                  const std::string& path,std::string& error,native_lifecycle::NativeRawFrame* raw_frame
 #if defined(EMUCAP_RPCS3_SYSIO_CONTINUATION) || defined(EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1)
                  ,sysio_native::Publication* sysio
@@ -241,12 +244,12 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
 #endif
 ) {
 #ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
-  if(private_nousb::guest_unavailable_v1()!=bool(nousb)){
+  if(!collected&&private_nousb::guest_unavailable_v1()!=bool(nousb)){
     error="NoUSB Root publication lost its actual mode/class companion";return false;
   }
 #endif
 #ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
-  if(private_watchdog::guest_unavailable_v1()!=bool(nowd)){
+  if(!collected&&private_watchdog::guest_unavailable_v1()!=bool(nowd)){
     error="NoWD Root publication lost its actual mode/class companion";return false;
   }
 #ifndef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
@@ -270,7 +273,7 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
 #else
   auto* actual_sysio=sysio;
 #endif
-  const auto held=[&](std::string& why){
+  const auto diagnostic_held=[&](std::string& why){
 #ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
     return retain_device_diagnostic_publication(status,raw_frame,actual_sysio,
       input_publication?&*input_publication:nullptr,usb_companion,nowd,why);
@@ -283,7 +286,7 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
 #endif
   };
 #elif defined(EMUCAP_RPCS3_SYSIO_CONTINUATION)
-  const auto held=[&](std::string& why){
+  const auto diagnostic_held=[&](std::string& why){
 #ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
     return retain_device_diagnostic_publication(status,raw_frame,sysio,usb_companion,nowd,why);
 #elif defined(EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1)
@@ -298,7 +301,7 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
     bool bound(const Status&,std::string&){return false;}
     bool check(std::string&,native_lifecycle::NativeRawFrame*){return false;}
   };
-  const auto held=[&](std::string& why){
+  const auto diagnostic_held=[&](std::string& why){
 #ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
     return retain_device_diagnostic_publication(status,raw_frame,static_cast<NoSysio*>(nullptr),usb_companion,nowd,why);
 #else
@@ -306,7 +309,7 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
 #endif
   };
 #else
-  const auto held=[&](std::string& why){
+  const auto diagnostic_held=[&](std::string& why){
     bool has_raw=false;
     for(const auto& family:status.lifecycle_status)if(family.family==lifecycle_state::Family::raw_spu_cleanup&&
         family.outcome!=lifecycle_state::Outcome::unsupported)has_raw=true;
@@ -322,6 +325,20 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
   };
 #endif
 #endif
+  const auto held=[&](std::string& why){
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+    if(collected) {
+      if(!collected->selected(why)||!collected->bound(status.generation,status.capture_serial,status.collected_payloads,why))return false;
+      const bool accepted=collected->check([&]{return diagnostic_held(why);},why);
+      const bool retained=collected->bound(status.generation,status.capture_serial,status.collected_payloads,why);
+      return accepted&&retained;
+    }
+#else
+    (void)collected;
+#endif
+    if(!status.collected_payloads.empty()){why="Root collecting payload requires live frames";return false;}
+    return diagnostic_held(why);
+  };
   return publish_retained(held,[&]{
   using emucap_producer::Json;
   Json root=Json::object();root.set("schema",Json(1));
@@ -367,6 +384,18 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
     families.push(std::move(row));
   }
   root.set("families",families);
+  Json collected_values=Json::array();
+  for(const auto& payload:status.collected_payloads) {
+    Json row=Json::object();row.set("family",Json(payload.family));
+    row.set("canonical_eligible",Json(false));row.set("alias_closure",Json("pending_parent_proof"));
+    auto words=Json::array();
+    for(const auto& word:payload.words) {
+      auto item=Json::object();item.set("key",Json(word.first));
+      item.set("value",Json(static_cast<unsigned long long>(word.second)));words.push(std::move(item));
+    }
+    row.set("values",words);collected_values.push(std::move(row));
+  }
+  if(!status.collected_payloads.empty())root.set("collecting_class_payloads",collected_values);
 #ifdef EMUCAP_RPCS3_SYSIO_CONTINUATION
   if(sysio)root.set("sysio_continuation",sysio->json());
 #endif
@@ -385,6 +414,84 @@ bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequ
     return emucap_producer::write_file_atomic(path,bytes,why);
   },error);
 }
+bool write_trace(const Status& status,uint64_t tick,uint64_t actor,uint64_t sequence,
+                 const std::string& path,std::string& error,native_lifecycle::NativeRawFrame* raw_frame
+#if defined(EMUCAP_RPCS3_SYSIO_CONTINUATION) || defined(EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1)
+                 ,sysio_native::Publication* sysio
+#endif
+#ifdef EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1
+                 ,native_mcp_input::CaptureRead* input
+                 ,const std::function<bool(std::string&)>& physical
+#endif
+#ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
+                 ,private_nousb::Publication* nousb
+#endif
+#ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
+                 ,nowd_publication::Companion* nowd
+#endif
+) {
+  return write_trace_impl(nullptr,status,tick,actor,sequence,path,error,raw_frame
+#if defined(EMUCAP_RPCS3_SYSIO_CONTINUATION) || defined(EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1)
+    ,sysio
+#endif
+#ifdef EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1
+    ,input,physical
+#endif
+#ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
+    ,nousb
+#endif
+#ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
+    ,nowd
+#endif
+);
+}
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+bool capture_collected(uint64_t generation,const std::function<bool()>& frozen,const observe::Partial& source,
+    Status& output,std::string& error,native_class_collection::Frames& collected,const NativeIdentityCut* cut,
+    native_lifecycle::NativeRawFrame* raw) {
+  output={};
+  if(!collected.selected(error)||!cut||!collected.bound(*cut,source,error))return false;
+  // Root can only consume the payload with its SAME live producer frame.
+  const auto retained=[&]{return collected.check([&]{return frozen&&frozen();},error);};
+  Status candidate;
+  if(!capture(generation,retained,source,candidate,error,cut,raw))return false;
+  if(!collected.check([&]{return true;},error)||!collected.bound(*cut,source,error))return false;
+  candidate.collected_payloads=collected.payloads();
+  if(!collected.bound(candidate.generation,candidate.capture_serial,candidate.collected_payloads,error))return false;
+  output=std::move(candidate);return true;
+}
+bool write_trace_collected(native_class_collection::Frames& collected,const Status& status,uint64_t tick,uint64_t actor,uint64_t sequence,
+                 const std::string& path,std::string& error,native_lifecycle::NativeRawFrame* raw_frame
+#if defined(EMUCAP_RPCS3_SYSIO_CONTINUATION) || defined(EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1)
+                 ,sysio_native::Publication* sysio
+#endif
+#ifdef EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1
+                 ,native_mcp_input::CaptureRead* input
+                 ,const std::function<bool(std::string&)>& physical
+#endif
+#ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
+                 ,private_nousb::Publication* nousb
+#endif
+#ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
+                 ,nowd_publication::Companion* nowd
+#endif
+) {
+  return write_trace_impl(&collected,status,tick,actor,sequence,path,error,raw_frame
+#if defined(EMUCAP_RPCS3_SYSIO_CONTINUATION) || defined(EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1)
+    ,sysio
+#endif
+#ifdef EMUCAP_RPCS3_MCP_ROOT_PUBLICATION_V1
+    ,input,physical
+#endif
+#ifdef EMUCAP_RPCS3_NOUSB_ROOT_PUBLICATION_V1
+    ,nousb
+#endif
+#ifdef EMUCAP_RPCS3_NOWD_ROOT_PUBLICATION_V1
+    ,nowd
+#endif
+);
+}
+#endif
 bool test_provenance_rejections(uint64_t generation,const std::function<bool()>& frozen,
     const observe::Partial& current,std::vector<std::string>& verified,std::string& error) {
   verified.clear();
