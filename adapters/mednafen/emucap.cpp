@@ -1271,6 +1271,18 @@ bool json_u32_arg(
   return true;
 }
 
+// File path argument, decoded from the re-serialized request. json_str() stops at the first quote
+// and keeps escapes, so a path holding a quote or a backslash would name another file while the
+// operation reports success.
+bool json_path_arg(long id, const std::string& line, const char* key, std::string& out) {
+  const EmucapJsonPathStatus status = emucap_json_path_value(line, key, out);
+  if (status == EmucapJsonPathStatus::valid && !out.empty()) return true;
+  reply_err(id, "bad_params", status == EmucapJsonPathStatus::invalid
+      ? "path must be one JSON string without an embedded NUL"
+      : "path is required");
+  return false;
+}
+
 bool publish_native_failure(
     const char* operation,
     const char* reason,
@@ -2267,8 +2279,8 @@ void handle_dump_memory(long id, const std::string& line) {
     reply_err(id, "unsupported", "dump_memory requires debugger address spaces");
     return;
   }
-  std::string dir = json_str(line, "path");
-  if (dir.empty()) { reply_err(id, "bad_params", "path is required"); return; }
+  std::string dir;
+  if (!json_path_arg(id, line, "path", dir)) return;
   if (!mkdir_p(dir)) { reply_err(id, "io_error", "failed to create directory"); return; }
 
   static uint8 buf[0x10000];   // 64KB 청크(거대 length로 인한 과대 할당·스택 부담 회피)
@@ -2476,8 +2488,8 @@ void handle_get_state(long id, const std::string& line) {
 }
 
 void handle_save_state(long id, const std::string& line) {
-  std::string path = json_str(line, "path");
-  if (path.empty()) { reply_err(id, "bad_params", "path is required"); return; }
+  std::string path;
+  if (!json_path_arg(id, line, "path", path)) return;
   try {
     MemoryStream staged;
     MDFNSS_SaveSM(&staged);
@@ -2553,7 +2565,9 @@ bool restore_state_transaction(long id, const std::string& path, bool& output_hi
 
 void handle_load_state(long id, const std::string& line) {
   bool output_history = false;
-  if (!restore_state_transaction(id, json_str(line, "path"), output_history)) return;
+  std::string path;
+  if (!json_path_arg(id, line, "path", path)) return;
+  if (!restore_state_transaction(id, path, output_history)) return;
   // The native CPU acknowledges replacement after discarding old callback locals.
   // WS also distinguishes an exhausted/idle slice from an instruction-ready park.
   if (defer_native_core_refresh(id, output_history ? CORE_REFRESH_LOAD_STATE_WITH_OUTPUT
@@ -3851,7 +3865,8 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
     // Saturn "physical"은 미구현(read=0)이라 타깃 읽기가 조용히 all-zeros를 줘 거짓 probe 결과를 낸다 —
     // read_memory와 동일하게 거부한다(상태-파괴적 savestate 로드/프레임 진행 전에).
     if (reject_ss_physical_read(id, probe_mt)) return;
-    std::string path = json_str(line, "state");
+    std::string path;
+    if (!json_path_arg(id, line, "state", path)) return;
     long frames = 0;
     json_num(line, "frame", frames);
     if (!normalize_sync_advance(id, frames, true)) return;

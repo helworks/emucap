@@ -180,4 +180,36 @@ inline EmucapJsonStringArrayStatus emucap_json_string_array(
   return EmucapJsonStringArrayStatus::invalid;
 }
 
+enum class EmucapJsonPathStatus {
+  absent,
+  valid,
+  invalid,
+};
+
+// One file-path member, decoded. The request line is re-serialized JSON, so a path containing a
+// quote, a backslash or a control character arrives escaped; returning the bytes up to the next
+// quote would name a different file. The key must select exactly one string member, and a decoded
+// NUL is rejected because a C path would end there. An empty string is returned as valid so the
+// caller keeps its own "required" wording.
+inline EmucapJsonPathStatus emucap_json_path_value(
+    const std::string& json,
+    const char* key,
+    std::string& path) {
+  path.clear();
+  std::size_t position = 0;
+  const emucap_json_strings_detail::KeySearchStatus key_status =
+      emucap_json_strings_detail::find_key_value(json, key, position);
+  if (key_status == emucap_json_strings_detail::KeySearchStatus::absent)
+    return EmucapJsonPathStatus::absent;
+  if (key_status == emucap_json_strings_detail::KeySearchStatus::invalid)
+    return EmucapJsonPathStatus::invalid;
+  emucap_json_strings_detail::skip_space(json, position);
+  std::string decoded;
+  if (!emucap_json_strings_detail::parse_string(json, position, decoded)
+      || decoded.find('\0') != std::string::npos)
+    return EmucapJsonPathStatus::invalid;
+  path.swap(decoded);
+  return EmucapJsonPathStatus::valid;
+}
+
 #endif
