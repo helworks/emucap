@@ -10,6 +10,32 @@ import ast
 import sys
 import hashlib
 
+def native_vfs_plan(argv):
+    enabled='--native-vfs' in argv
+    sdk='--native-vfs-sdk' in argv
+    if sdk and not enabled:raise ValueError('VFS SDK requires explicit --native-vfs')
+    if enabled:
+        required={'--native-mcp','--static-profile','--fxo-lifetime','--private-input',
+                  '--rsx-turns','--cold-controller','--private-nousb'}
+        missing=required-set(argv)
+        if missing:raise ValueError('VFS requires actual guarded private Native profile: '+','.join(sorted(missing)))
+    return {'enabled':enabled,'sdk_only':sdk,'runtime_profile':'sealed-readonly-direct-v1',
+            'bootstrap_abi':'native-loader-main-hle-queue21-v1' if enabled else None,
+            'bootstrap_abi_literal':'EMUCAP_RPCS3_VFS_BOOTSTRAP_ABI:native-loader-main-hle-queue21-v1' if enabled else None,
+            'native_guest_proven':False,'checkpoint_replay':False,'full_state':False}
+native_vfs_selection=native_vfs_plan(sys.argv[1:])
+native_vfs=native_vfs_selection['enabled']
+native_vfs_sdk=native_vfs_selection['sdk_only']
+from spu_vertical_builder import validate_options as validate_spu_vertical
+import spu_vertical_builder
+native_spu_vertical,native_spu_vertical_sdk=validate_spu_vertical(sys.argv[1:])
+
+def spu_cached_compile_command(metadata):
+    command=metadata.get('native_spu_compile_command')
+    if not isinstance(command,list) or not command or any(not isinstance(x,str) for x in command):return None
+    return list(command)
+
+
 native_mcp = '--native-mcp' in sys.argv
 cold_controller = '--cold-controller' in sys.argv
 class_collection = '--class-collection' in sys.argv
@@ -97,7 +123,7 @@ def private_nousb_alias(plan,adapter,name):
     return adapter/('experimental' if name.startswith('native_') or name in
         {'raw_spu_lease.h','sysio_continuation.h','sysio_publication.h','private_nousb.h',
          'cold_controller.h','cold_state.h','cold_ack.h','cold_storage.h',
-         'parked_pause.h','mcp_replay_ingress.h','private_thread_writer_fence.h','class_collection.h'} else 'host')/name
+         'parked_pause.h','mcp_replay_ingress.h','private_thread_writer_fence.h','class_collection.h','class_policy_context.h'} else 'host')/name
 def seed_private_nousb_system(plan,native_sdk,overlay):
     if not plan['enabled']:return
     relative=Path('rpcs3/Emu/System.cpp');target=overlay/relative
@@ -176,7 +202,7 @@ assert not sysio_continuation or sysio_sdk or private_evidence, 'linked SysIO re
 if private_evidence:private_evidence.mkdir(parents=True,exist_ok=False)
 private_records=[]
 runtime_marker=nousb_plan['runtime_abi']
-syntax_sdk = identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk or sysio_sdk or watchdog_sdk or (native_mcp and '--assembled-mcp-sdk' in sys.argv)
+syntax_sdk = native_spu_vertical_sdk or native_vfs_sdk or identity_sdk or lifecycle_sdk or private_input_sdk or raw_spu_sdk or sysio_sdk or watchdog_sdk or (native_mcp and '--assembled-mcp-sdk' in sys.argv)
 assert not syntax_sdk or '--link' not in sys.argv, 'SDK mode cannot link/run Native'
 if not syntax_sdk and not record_build:
     for test in ('scheduler','boundary','dispatch','scheduler-device','scheduler-delegate'):
@@ -336,6 +362,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         shutil.copy2(adapter/'experimental/private_thread_writer_fence.h',headers/'private_thread_writer_fence.h')
     if class_collection:
         shutil.copy2(adapter/'experimental/class_collection.h',headers/'class_collection.h')
+        if (adapter/'experimental/class_policy_context.h').exists():
+            shutil.copy2(adapter/'experimental/class_policy_context.h',headers/'class_policy_context.h')
+        shutil.copy2(adapter/'host/emucap_rpcs3_fxo_admission.h',headers/'emucap_rpcs3_fxo_admission.h')
     if private_watchdog:
         watchdog.stage_headers(headers)
     shutil.copy2(root / 'emucap/adapters/_common/emucap_producer.h', headers / 'emucap_producer.h')
@@ -345,9 +374,13 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     if '--trace-scheduler' in sys.argv:
         subprocess.run(['python3', str(adapter / 'experimental/apply-scheduler-trace-hooks.py'), str(overlay)], check=True)
     hooks.apply(overlay)
+    subprocess.run(['python3',str(adapter/'experimental/apply-native-vfs-preflight.py'),str(headers/'emucap_rpcs3.cpp')],check=True)
+    subprocess.run(['python3',str(adapter/'experimental/apply-native-spu-preflight.py'),str(headers/'emucap_rpcs3.cpp')],check=True)
     if native_mcp:
         subprocess.run(['python3',str(adapter/'experimental/apply-mcp-replay-bridge.py'),
                         str(headers/'emucap_rpcs3.cpp')],check=True)
+    if native_vfs:
+        subprocess.run(['python3',str(adapter/'experimental/apply-native-vfs.py'),str(overlay)],check=True)
     subprocess.run(['python3', str(adapter / 'experimental/apply-dispatch-hooks.py'), str(overlay)], check=True)
     if private_watchdog:
         watchdog.seed_system(native_sdk, overlay)
@@ -409,6 +442,10 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                         str(native_sdk),str(overlay)],check=True)
         fxo_manifest=json.loads((overlay/'fxo-lifetime-manifest.json').read_text())
         assert not fxo_manifest['complete_hook_coverage'], 'lifecycle diagnostics cannot invent provider coverage'
+        if native_mcp:
+            subprocess.run(['python3',str(adapter/'experimental/apply-fxo-header-entry-hooks.py'),
+                            '--sdk',str(native_sdk),'--overlay',str(overlay)],check=True)
+            fxo_manifest['header_entries']=json.loads((overlay/'fxo-header-entry-manifest.json').read_text())
     raw_manifest=None
     if raw_spu:
         shutil.copy2(adapter/'experimental/raw_spu_lease.h',headers/'raw_spu_lease.h')
@@ -441,11 +478,13 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     if thread_writers:
         subprocess.run(['python3',str(adapter/'experimental/apply-private-thread-writer-hooks.py'),
                         '--source',str(native_sdk),'--overlay',str(overlay)],check=True)
+    spu_vertical_manifest=spu_vertical_builder.apply(adapter,native_sdk,overlay) if native_spu_vertical else None
     pairs = [(overlay / rel, '/' + rel) for rel in inputs if rel.endswith('.cpp')]
     if cold_controller:
         pairs += [(overlay/relative,'/'+relative) for relative in cold_targets]
         pairs.append((adapter/'experimental/cold_controller.cpp','/emucap/emucap_rpcs3.cpp'))
     pairs += [(adapter / 'experimental/native_scheduler.cpp', '/emucap/emucap_rpcs3.cpp')]
+    if native_vfs:pairs += [(adapter/'experimental/native_vfs.cpp','/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_observe.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/native_root.cpp', '/emucap/emucap_rpcs3.cpp')]
     pairs += [(adapter / 'experimental/admission_observer.cpp', '/emucap/emucap_rpcs3.cpp')]
@@ -577,6 +616,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                for source,suffix in pairs]
     if private_watchdog:
         pairs = watchdog.route_pairs(pairs, overlay, headers)
+    if native_mcp and fxo_manifest and 'header_entries' in fxo_manifest:
+        pairs += [(overlay/row['path'],'/'+row['path']) for row in fxo_manifest['header_entries']['entries']]
     if thread_writers:
         pairs += [(overlay/'Utilities/Thread.cpp','/Utilities/Thread.cpp'),
                   (adapter/'experimental/private_thread_writer_fence.cpp','/emucap/emucap_rpcs3.cpp')]
@@ -600,6 +641,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
     overlay_signature = b'native-overlay-v4-private-quote-first' + json.dumps(sorted(stable_names)).encode()
     # A defining TU can be shared by foreign/VM/scalar overlays. Compile/link
     # its final composed source once, never duplicate the same object at link.
+    if native_spu_vertical:pairs=spu_vertical_builder.route_pairs(pairs,overlay)
     unique_pairs=[];seen_sources={}
     for source,suffix in pairs:
         key=source.resolve()
@@ -634,6 +676,10 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
         if syntax_sdk and thread_writers:
             sdk_names |= {'Thread.cpp','private_thread_writer_fence.cpp','sys_usbd.cpp',
                           'sys_game.cpp','native_watchdog_profile.cpp'}
+        if syntax_sdk and native_mcp and fxo_manifest and 'header_entries' in fxo_manifest:
+            sdk_names |= {Path(row['path']).name for row in fxo_manifest['header_entries']['entries']}
+        if native_vfs_sdk:sdk_names={'native_vfs.cpp','native_scheduler.cpp','PPUModule.cpp','PPUThread.cpp','lv2.cpp','sys_fs.cpp','emucap_rpcs3.cpp'}
+        if native_spu_vertical_sdk:sdk_names={'native_scheduler.cpp','native_replay.cpp','native_profile.cpp','native_runtime.cpp','native_watchdog_profile.cpp',*(Path(x).name for x in spu_vertical_builder.UNITS)}
         if syntax_sdk and source.name not in sdk_names:
             continue
         entry = next(row for row in commands if row['file'].endswith(suffix))
@@ -651,6 +697,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                                    (adapter / 'experimental/native_scheduler.h').read_bytes() + overlay_signature + (b'diagnostic-trace' if diagnostic_flag else b'') + (b'static-profile' if static_flag else b'') + (b'own-fields' if own_flag else b'') + (b'fxo-hooks' if fxo_flag else b'') + (b'private-input' if input_flag else b'') + (b'raw-class-lease-v1' if raw_flag else b'') + (b'sysio-continuation-v1' if sysio_flag else b'')).hexdigest()
         if private_watchdog and watchdog.uses_selected_profile(source,headers):
             signature = hashlib.sha256(signature.encode()+b'watchdog-profile-layout-v1').hexdigest()
+        if native_vfs:signature=hashlib.sha256(signature.encode()+b'native-vfs-direct-syscall-v1').hexdigest()
+        if native_spu_vertical:signature=hashlib.sha256(signature.encode()+b'native-spu-mailbox-dma-exit-v1').hexdigest()
         if native_mcp:
             signature = hashlib.sha256(signature.encode()+b'native-mcp-root-publication-v1').hexdigest()
             if cold_controller:
@@ -664,11 +712,12 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             old = json.loads(metadata.read_text())
             reuse = old['signature'] == signature and all(Path(p).exists() and digest(Path(p)) == h for p, h in old['headers'].items())
             reuse = reuse and all(generated.get(p) == h for p, h in old.get('overlay_headers', {}).items())
+            if native_spu_vertical:reuse = reuse and spu_cached_compile_command(old) is not None
         if reuse and not syntax_sdk:
             print('reuse isolated', source.name, flush=True)
             if record_build:private_records.append({'source':str(source.relative_to(overlay)) if source.is_relative_to(overlay) else str(source.relative_to(root)),
                 'source_sha256':digest(source),'object':str(output),'object_sha256':digest(output),'reused':True,
-                'signature':signature,'command':entry['command'],'metadata':json.loads(metadata.read_text())})
+                'signature':signature,'command':spu_cached_compile_command(old) if native_spu_vertical else entry['command'],'metadata':json.loads(metadata.read_text())})
             if record_build:archive_compiler_record(private_records[-1],source,index)
             objects.append(str(output))
             continue
@@ -693,6 +742,8 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                      *quote_args, '-iquote', str(original_parent)]
         dependencies = output.with_suffix('.d')
         if not syntax_sdk: args[1:1] = ['-MD', '-MF', str(dependencies)]
+        if native_vfs:args.insert(1,'-DEMUCAP_RPCS3_NATIVE_VFS_V1=1')
+        if native_spu_vertical:args.insert(1,'-DEMUCAP_RPCS3_NATIVE_SPU_VERTICAL_V1=1')
         if diagnostic_flag: args.insert(1, '-DEMUCAP_RPCS3_DIAGNOSTIC_TRACE=1')
         if static_flag: args.insert(1, '-DEMUCAP_RPCS3_STATIC_PROFILE=1')
         if own_flag: args.insert(1, '-DEMUCAP_RPCS3_OWN_FIELDS=1')
@@ -730,7 +781,7 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
                     assert relative in generated, 'generated build ID lacks preserved overlay hash'
                     continue  # Generated-only: already in overlay_headers, never a Host Source alias.
                 if path.suffix == '.h' and path.parent == headers:
-                    actual = (root / 'emucap/adapters/_common' / path.name if path.name == 'emucap_producer.h'
+                    actual = (root / 'emucap/adapters/_common' / path.name if path.name in {'emucap_producer.h','emucap_front_auth.h'}
                               else watchdog.header_origin(path.name) if private_watchdog and watchdog.header_origin(path.name)
                               else private_nousb_alias(nousb_plan,adapter,path.name))
                     # Base Source and effective overlay can differ after the
@@ -747,7 +798,9 @@ with tempfile.TemporaryDirectory(prefix='rpcs3-native-check-') as tmp:
             if not Path(p).is_file() or hashlib.sha256(Path(p).read_bytes()).hexdigest()!=h
         ]
         assert not invalid_headers, ('metadata header alias missing or differs from actual compiled bytes', invalid_headers)
-        metadata.write_text(json.dumps({'signature': signature, 'headers': headers_used, 'overlay_headers': overlays_used}))
+        metadata_value={'signature': signature, 'headers': headers_used, 'overlay_headers': overlays_used}
+        if native_spu_vertical:metadata_value['native_spu_compile_command']=[word.replace(str(overlay),'$PRIVATE_OVERLAY') for word in args]
+        metadata.write_text(json.dumps(metadata_value))
         if record_build:archive_compiler_record(private_records[-1],source,index)
         objects.append(str(output))
     if '--link' in sys.argv:
@@ -910,6 +963,11 @@ if record_build and private_evidence:
     receipt={'sysio_continuation':sysio_continuation,'schema':1,'private_input':private_input,'raw_spu_lease':raw_spu,'runtime_abi':runtime_marker if private_input else 'raw-spu-class-lease-v1','sdk_only':syntax_sdk,
              'admission_supported':False,'source_sha256':source_inputs,'generated_sha256':generated,
              'native_callers':input_roots,'compiler_records':private_records}
+    receipt['native_vfs']=dict(native_vfs_selection,compiled=native_vfs and not syntax_sdk)
+    receipt['native_spu_vertical']={'enabled':native_spu_vertical,'compiled':native_spu_vertical and not syntax_sdk,
+        'mode':spu_vertical_builder.MODE,'runtime_abi':spu_vertical_builder.ABI,
+        'source_hooks':spu_vertical_manifest,'public_support':False}
+
     if native_mcp:
         receipt.update(native_mcp_selected=True,compiled_native_mcp=not syntax_sdk,
             class_collection_selected=class_collection,compiled_class_collection=class_collection and not syntax_sdk,

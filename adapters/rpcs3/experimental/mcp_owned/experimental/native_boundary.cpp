@@ -378,21 +378,24 @@ std::shared_ptr<BoundaryQueue::Ticket> enqueue_transaction(Transaction action) {
     return action(*current, error);
   });
 }
-static bool poll_impl(ppu_thread& ppu, bool blocked) {
+template<class NativeCpu> static bool poll_impl(NativeCpu& ppu, bool blocked) {
   if (!requests.has_pending()) return true;
   std::string error;
-  const bool ok = (blocked ? visit_wait : visit)(ppu, [](Frozen& boundary, std::string& failure) {
+  Action work=[](Frozen& boundary, std::string& failure) {
     current = &boundary;
     const bool executed = requests.execute(boundary.position, failure);
     current = nullptr;
     return executed;
-  }, error);
+  };
+  const bool ok=blocked?visit_wait(ppu,work,error):visit(ppu,work,error);
   if (!ok) requests.cancel();
   return ok;
 }
 bool poll(ppu_thread& ppu) { return poll_impl(ppu, false); }
 bool poll_wait(ppu_thread& ppu) { return poll_impl(ppu, true); }
-static bool visit_impl(ppu_thread& ppu, Action action, std::string& error, bool reacquire) {
+bool poll(cpu_thread& source) {return poll_impl(source,false);}
+bool poll_wait(cpu_thread& source) {return poll_impl(source,true);}
+template<class NativeCpu> static bool visit_impl(NativeCpu& ppu, Action action, std::string& error, bool reacquire) {
   auto* pause = emucap_rpcs3_pause_coordinator();
   if (!pause) { error = "RPC frozen controller is unavailable"; return false; }
   const auto position = native_scheduler::checkpoint();
@@ -447,6 +450,22 @@ static bool visit_impl(ppu_thread& ppu, Action action, std::string& error, bool 
 }
 bool visit(ppu_thread& ppu, Action action, std::string& error) { return visit_impl(ppu, std::move(action), error, true); }
 bool visit_wait(ppu_thread& ppu, Action action, std::string& error) { return visit_impl(ppu, std::move(action), error, false); }
+static bool supported_source(cpu_thread& source,std::string& error) {
+  const auto kind=source.get_class();
+  if(kind!=thread_class::ppu && kind!=thread_class::spu) {
+    error="RPC generic controller requires actual PPU/SPU Native CPU source";return false;
+  }
+  if(!native_scheduler::physical_owner(source.id)) {
+    error="RPC generic controller source does not physically own its causal token";return false;
+  }
+  return true;
+}
+bool visit(cpu_thread& source,Action action,std::string& error) {
+  return supported_source(source,error)&&visit_impl(source,std::move(action),error,true);
+}
+bool visit_wait(cpu_thread& source,Action action,std::string& error) {
+  return supported_source(source,error)&&visit_impl(source,std::move(action),error,false);
+}
 void cancel() {
   requests.cancel();native_rsx_turn::cancel();cold_controller::cancel();
   std::shared_ptr<Transfer> transfer;

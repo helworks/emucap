@@ -11,12 +11,14 @@
 #include <utility>
 #include <vector>
 class ppu_thread;
+class cpu_thread;
 namespace rsx { class thread; namespace FIFO { class FIFO_control; } }
 namespace emucap_rpcs3::native_scheduler {
 bool physical_owner(uint64_t source);
 struct CoreTurn {uint64_t source,domain,event_id,deadline,tick,sequence;};
 bool read_actual_delegate(CoreTurn&);
 bool can_reacquire(ppu_thread&);
+bool can_reacquire(cpu_thread&);
 }
 namespace emucap_rpcs3::native_rsx_turn {
 enum class Stop : uint64_t { none, idle, quantum, waiting_label, waiting_arguments,
@@ -44,6 +46,8 @@ void require_label(::rsx::thread&,uint32_t address,uint32_t expected);
 bool prepare(ppu_thread&,std::optional<uint64_t>& epoch,std::string&);
 bool deliver(ppu_thread&,uint64_t epoch,uint64_t deadline,
              const std::function<bool()>& enter,const std::function<bool()>& leave,std::string&);
+bool prepare(cpu_thread&,std::optional<uint64_t>&,std::string&);
+bool deliver(cpu_thread&,uint64_t,uint64_t,const std::function<bool()>&,const std::function<bool()>&,std::string&);
 bool capture(uint64_t generation,const std::function<bool()>& frozen,
              std::vector<std::pair<std::string,uint64_t>>&,std::string&);
 std::vector<std::pair<std::string,uint64_t>> semantic_words();

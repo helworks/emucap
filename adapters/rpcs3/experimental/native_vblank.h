@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 class ppu_thread;
+class cpu_thread;
 struct lv2_event_queue;
 namespace rsx {class thread;}
 namespace emucap_rpcs3::native_vblank {
@@ -16,6 +17,8 @@ bool run_worker(::rsx::thread*,std::function<void(uint64_t)> post);
 bool synchronize(ppu_thread&,uint64_t now,std::optional<uint64_t>& deadline,std::string&);
 bool deliver(ppu_thread&,uint64_t deadline,const std::function<bool()>& enter,
              const std::function<bool()>& leave,std::string&);
+bool synchronize(cpu_thread&,uint64_t,std::optional<uint64_t>&,std::string&);
+bool deliver(cpu_thread&,uint64_t,const std::function<bool()>&,const std::function<bool()>&,std::string&);
 bool advance(uint64_t delivered,std::string&);
 // These hooks borrow actual locks held by this worker's private transaction.
 // Callers cannot assert exclusion or supply a queue/port capability themselves.

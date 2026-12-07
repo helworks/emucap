@@ -58,10 +58,12 @@ bool capture(const std::function<bool()>& frozen,uint64_t generation,Words& outp
   if(!cpu_limits::capture({generation,true,true},limits,error))return false;
   append("cpu_limits.",limits);
   if(!retained(generation)){if(error.empty())error="native runtime lease/profile revoked";return false;}
-  words.emplace_back("profile.schema",1);words.emplace_back("profile.semantic_id",birth.semantic_profile_id);
+  words.emplace_back("profile.schema",selected.spu_vertical_policy?3:2);words.emplace_back("profile.semantic_id",birth.semantic_profile_id);
   words.emplace_back("profile.ppu_decoder",birth.ppu_decoder);words.emplace_back("profile.spu_decoder",birth.spu_decoder);
   words.emplace_back("profile.llvm_precompilation",birth.llvm_precompilation);
   words.emplace_back("profile.spu_cache",selected.spu_cache);
+  words.emplace_back("profile.mfc_transfers_shuffling",selected.mfc_transfers_shuffling);
+  if(selected.spu_vertical_policy)words.emplace_back("profile.spu_vertical_policy",selected.spu_vertical_policy);
   if(!guard.actual(error))return false;
   output=std::move(words);error.clear();return true;
 }

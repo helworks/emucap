@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "stdafx.h"
+#include "native_cpu_source.h"
 #include "native_vblank.h"
 #include "native_scheduler.h"
 #include "native_hle_commands.h"
@@ -257,7 +258,7 @@ bool run_worker(::rsx::thread* owner,std::function<void(uint64_t)> post) {
   }
   cv.notify_all();return true;
 }
-bool synchronize(ppu_thread& source,uint64_t now,std::optional<uint64_t>& deadline,std::string& error) {
+template<class NativeCpu> static bool synchronize_source(NativeCpu& source,uint64_t now,std::optional<uint64_t>& deadline,std::string& error) {
   auto* owner=::rsx::get_current_renderer();
   if(!owner){error="native VBlank renderer unavailable";return false;}
   if(!owner->rsx_thread_running){
@@ -288,7 +289,7 @@ bool synchronize(ppu_thread& source,uint64_t now,std::optional<uint64_t>& deadli
   if(source.check_state()){error="native VBlank startup source stopped";return false;}
   error.clear();return true;
 }
-bool deliver(ppu_thread& source,uint64_t deadline,const std::function<bool()>& enter,
+template<class NativeCpu> static bool deliver_source(NativeCpu& source,uint64_t deadline,const std::function<bool()>& enter,
              const std::function<bool()>& leave,std::string& error) {
   auto work=std::make_shared<Task>();work->source=source.id;work->deadline=deadline;work->enter=enter;work->leave=leave;
   lv2_obj::prepare_for_sleep(source);
@@ -350,4 +351,17 @@ void cancel() {
   if(task&&!task->started){task->done=true;task->ok=false;task.reset();}
   cv.notify_all();
 }
+bool synchronize(ppu_thread& source,uint64_t now,std::optional<uint64_t>& deadline,std::string& error) {
+ return synchronize_source(source,now,deadline,error);
+}
+bool synchronize(cpu_thread& source,uint64_t now,std::optional<uint64_t>& deadline,std::string& error) {
+ return native_cpu_source::valid(source,error)&&synchronize_source(source,now,deadline,error);
+}
+bool deliver(ppu_thread& source,uint64_t deadline,const std::function<bool()>& enter,const std::function<bool()>& leave,std::string& error) {
+ return deliver_source(source,deadline,enter,leave,error);
+}
+bool deliver(cpu_thread& source,uint64_t deadline,const std::function<bool()>& enter,const std::function<bool()>& leave,std::string& error) {
+ return native_cpu_source::valid(source,error)&&deliver_source(source,deadline,enter,leave,error);
+}
+
 }

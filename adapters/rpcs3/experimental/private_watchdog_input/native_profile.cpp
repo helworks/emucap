@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "stdafx.h"
 #include "native_profile.h"
+#include "emucap_rpcs3_spu_vertical_policy.h"
 #include "native_scheduler.h"
 #include "Emu/system_config.h"
 #include "Emu/System.h"
@@ -21,6 +22,12 @@ Resolved observe() {
   Resolved result;
   result.ppu_decoder=static_cast<uint32_t>(g_cfg.core.ppu_decoder.get());
   result.spu_decoder=static_cast<uint32_t>(g_cfg.core.spu_decoder.get());
+  result.mfc_transfers_shuffling=static_cast<uint32_t>(g_cfg.core.mfc_transfers_shuffling.get());
+#ifdef EMUCAP_RPCS3_NATIVE_SPU_VERTICAL_V1
+  result.spu_vertical_policy=spu_vertical_policy::resolve(std::getenv("EMUCAP_RPCS3_NATIVE_SPU_VERTICAL"),true);
+#else
+  result.spu_vertical_policy=spu_vertical_policy::resolve(std::getenv("EMUCAP_RPCS3_NATIVE_SPU_VERTICAL"),false);
+#endif
   result.llvm_precompilation=bool(g_cfg.core.llvm_precompilation);
   result.spu_cache=bool(g_cfg.core.spu_cache);
   result.ppu_prof=bool(g_cfg.core.ppu_prof);result.spu_prof=bool(g_cfg.core.spu_prof);
@@ -39,6 +46,7 @@ bool requested() {
   return value;
 }
 bool seal_resolved_before_fxo(std::string& error) {
+  if(!requested()&&std::getenv("EMUCAP_RPCS3_NATIVE_SPU_VERTICAL")){error="SPU vertical mode requires actual Native static birth profile";return false;}
   if(!requested()){error.clear();return true;}
   if(!native_scheduler::enabled()){error="native birth profile requires the private scheduler";return false;}
   if(Emu.DeserialManager()){error="native birth profile forbids upstream deserialization";return false;}

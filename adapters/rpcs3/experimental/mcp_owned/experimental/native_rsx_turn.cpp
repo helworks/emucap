@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "stdafx.h"
+#include "native_cpu_source.h"
 #include "native_rsx_turn.h"
 #ifdef EMUCAP_RPCS3_COLD_CONTROLLER
 #include "cold_controller.h"
@@ -488,7 +489,7 @@ void require_label(::rsx::thread& owner,uint32_t address,uint32_t expected) {
      +vm::_ref<be_t<u32>>(address)!=expected)
     throw std::runtime_error("RSX packet-v1 unresolved label requires PPU handback; unsupported before native host wait");
 }
-bool prepare(ppu_thread& source,std::optional<uint64_t>& epoch,std::string& error) {
+template<class NativeCpu> static bool prepare_source(NativeCpu& source,std::optional<uint64_t>& epoch,std::string& error) {
 #ifdef EMUCAP_RPCS3_COLD_CONTROLLER
   if(cold_controller::admission_blocked()){error="RSX work excluded by cold controller";return false;}
 #endif
@@ -531,7 +532,7 @@ bool prepare(ppu_thread& source,std::optional<uint64_t>& epoch,std::string& erro
   }
   error.clear();return true;
 }
-bool deliver(ppu_thread& source,uint64_t epoch,uint64_t deadline,
+template<class NativeCpu> static bool deliver_source(NativeCpu& source,uint64_t epoch,uint64_t deadline,
              const std::function<bool()>& enter,const std::function<bool()>& leave,std::string& error) {
 #ifdef EMUCAP_RPCS3_COLD_CONTROLLER
   if(cold_controller::admission_blocked()){error="RSX work excluded by cold controller";return false;}
@@ -581,4 +582,15 @@ void cancel() {
   if(pending&&!pending->started){pending->done=true;pending->ok=false;pending.reset();}
   cv.notify_all();
 }
+bool prepare(ppu_thread& source,std::optional<uint64_t>& epoch,std::string& error) {return prepare_source(source,epoch,error);}
+bool prepare(cpu_thread& source,std::optional<uint64_t>& epoch,std::string& error) {
+ return native_cpu_source::valid(source,error)&&prepare_source(source,epoch,error);
+}
+bool deliver(ppu_thread& source,uint64_t epoch,uint64_t deadline,const std::function<bool()>& enter,const std::function<bool()>& leave,std::string& error) {
+ return deliver_source(source,epoch,deadline,enter,leave,error);
+}
+bool deliver(cpu_thread& source,uint64_t epoch,uint64_t deadline,const std::function<bool()>& enter,const std::function<bool()>& leave,std::string& error) {
+ return native_cpu_source::valid(source,error)&&deliver_source(source,epoch,deadline,enter,leave,error);
+}
+
 }

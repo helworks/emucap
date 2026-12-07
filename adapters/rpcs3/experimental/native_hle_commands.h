@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 class ppu_thread;
+class cpu_thread;
 struct cmd64;
 namespace rsx { class thread; }
 namespace emucap_rpcs3::native_scheduler {
@@ -21,6 +22,7 @@ bool enabled();
 // Metadata registration ONLY inside the creator; never enters/waits on Core.
 void created(::rsx::thread&, ppu_thread&);
 // Actual source actor, after the creating HLE returned and released its locks.
+bool synchronize(cpu_thread&, std::string&);
 bool synchronize(ppu_thread&, std::string&);
 bool tracked(const ppu_thread&);
 class QueueGuard {

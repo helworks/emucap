@@ -6,8 +6,8 @@
     "private_thread_writer_fence.cpp": "9ede5f7e5d30ea5445dd80e6639ecc2774469e31b6f3c192b11dcdce5a2f21ad",
     "private_thread_writer_fence.h": "18487a3441bdf77e0b9006cb9530cfdf32f41e20f4f54bd5f22b30e3f894dd29",
     "private_watchdog_input/apply-private-watchdog-hooks.py": "b65a20a19b11171159c5a31da45be8b15b4cd5b562a58fc0ac3f3908bae3c843",
-    "private_watchdog_input/native_profile.cpp": "5b0026fe06db308458ab452a1712f55813cdc67b6b5ef7e69463a2bce1fc80ea",
-    "private_watchdog_input/native_profile.h": "616cabe83d5c7018f5c711d34e8328bdfe75c9e529822f40b2dacccecb81cd36",
+    "private_watchdog_input/native_profile.cpp": "93c3fd6eb2ec86ea9d71a6e4895f5f861c994604ac2a476c28d7f59e92e6f6f8",
+    "private_watchdog_input/native_profile.h": "df356458da7215c9065b1d34bed642dedaa5a47d2e8aeb4f5fa8fb602be70bf9",
     "private_watchdog_input/native_watchdog_profile.cpp": "c8dd79d654038ec842d20448180a2bded8f31c625adae566e95895f1bab3a5ca",
     "private_watchdog_input/native_watchdog_profile.h": "fd94e20d8eec5a50d7bc2c016ceff4edb89c09b8efed3de95067cab0669030e8",
     "private_watchdog_input/overlay_files.py": "f3c3bb7716f0f064205fcb150437df0e85e9378d61e9a54268b08b2029bbaa34",
@@ -15,8 +15,12 @@
     "private_watchdog_input/private_watchdog.cpp": "57f2d73a66f4224beedb9a964013c616f75f605989da78d58ccfd76d4c34dc1c",
     "private_watchdog_input/private_watchdog.h": "8906792b5e4343e6bcd941f7b55e1a717e65d5cffd3f0f928fda07807f847bc2",
     "private_watchdog_input/private_watchdog_native.inc": "74f5fc2d8ef940bdc1bbeecd27982377a5684612d18cc00b4358b34da37829f2",
-    "private_watchdog_input/private_watchdog_state.h": "1c836d9e4c2382008450a8766732469b15541da2f1ea53fd27e371863f37a80d"
+    "private_watchdog_input/private_watchdog_state.h": "1c836d9e4c2382008450a8766732469b15541da2f1ea53fd27e371863f37a80d",
+    "../host/emucap_rpcs3_spu_vertical_policy.h": "a8cde4a47d27663ba3e29adb10ee3fd397cf039219b26f7900625d04bd23eea1"
   },
   "reviewed_writer_fence_report": "emucap-reports/private-thread-writer-fence-review.md",
-  "schema": 1
+  "schema": 3,
+  "previous_contract_sha256": "1671692eb5d5d4b17f8b6bf87b80a168bfc08618efa71d384bf7fd1792d1fbb3",
+  "profile_source_revision": "resolved-mfc-zero-native-spu-vertical-policy-v1",
+  "profile_revision_review_status": "candidate awaiting independent review"
 }

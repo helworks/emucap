@@ -142,6 +142,7 @@ public:
 }
 // END SERVICE OWNER SLOT
 class ppu_thread;
+class cpu_thread;
 namespace rsx { class thread; }
 namespace emucap_rpcs3::native_boundary {
 struct Transfer;
@@ -222,6 +223,12 @@ std::shared_ptr<BoundaryQueue::Ticket> enqueue(Action);
 std::shared_ptr<BoundaryQueue::Ticket> enqueue_transaction(Transaction);
 // Only call outside native locks, while the current PPU owns the logical core.
 bool poll(ppu_thread&);
+// Generic source is checked against real Native CPU kind and physical Core
+// ownership; no SPU can borrow a fabricated PPU context.
+bool poll(cpu_thread&);
+bool poll_wait(cpu_thread&);
+bool visit(cpu_thread&, Action, std::string& error);
+bool visit_wait(cpu_thread&, Action, std::string& error);
 // A committed HLE wait has already withdrawn native CPU/VM ownership. Resume
 // its pending logical transaction without check_state() waiting on the very
 // event that this transaction still has to deliver.

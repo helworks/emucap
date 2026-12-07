@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "stdafx.h"
+#include "native_cpu_source.h"
 #include "native_hle_commands.h"
 #include "hle_command_ledger.h"
 #include "native_scheduler.h"
@@ -114,7 +115,7 @@ void created(::rsx::thread& owner,ppu_thread& ppu) {
   renderer=&owner;
   target.store(&ppu,std::memory_order_release);
 }
-bool synchronize(ppu_thread& source,std::string& error) {
+template<class NativeCpu> static bool synchronize_source(NativeCpu& source,std::string& error) {
   if(!enabled()||!target.load(std::memory_order_acquire))return true;
   auto* owner=::rsx::get_current_renderer();
   if(!owner){error="GCM command renderer disappeared";return false;}
@@ -316,4 +317,9 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   if(!guard.check(error))return false;
   output=std::move(words);return true;
 }
+bool synchronize(ppu_thread& source,std::string& error) {return synchronize_source(source,error);}
+bool synchronize(cpu_thread& source,std::string& error) {
+ return native_cpu_source::valid(source,error)&&synchronize_source(source,error);
+}
+
 }

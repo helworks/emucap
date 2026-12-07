@@ -8,9 +8,11 @@
 
 namespace emucap_rpcs3::native_profile {
 using Receipt=spu_compiler_idle::ProfileReceipt;
-inline constexpr uint64_t semantic_id=0x5250435354410002ull;
+inline constexpr uint64_t semantic_id=0x5250435354410003ull;
 struct Resolved {
   uint32_t ppu_decoder=~0u,spu_decoder=~0u;
+  uint32_t mfc_transfers_shuffling=~0u;
+  uint32_t spu_vertical_policy=0;
   bool llvm_precompilation=true,spu_cache=true,ppu_prof=true,spu_prof=true,spu_debug=true;
   bool ppu_debug=true,ppu_history=true;
   uint32_t watchdog_policy=0;
@@ -28,6 +30,8 @@ public:
   bool establish(const Resolved& actual,std::string& error) {
     std::lock_guard lock(mutex_);
     if(sealed_||poisoned_){poisoned_=true;error="native profile seal cannot be established twice";return false;}
+    if(actual.spu_vertical_policy>1){poisoned_=true;error="Native SPU vertical policy invalid or build ABI missing";return false;}
+    if(actual.mfc_transfers_shuffling!=0){poisoned_=true;error="native deterministic profile requires resolved MFC transfer shuffling zero";return false;}
     if(actual.ppu_decoder!=0||actual.spu_decoder!=0||actual.llvm_precompilation||actual.spu_cache||
        actual.ppu_prof||actual.spu_prof||actual.spu_debug||actual.ppu_debug||actual.ppu_history||actual.configuration.empty()||
        actual.watchdog_policy>1||(actual.watchdog_policy==1&&actual.watchdog_bundle.empty())||

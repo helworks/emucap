@@ -6,8 +6,10 @@
 #include <string>
 #include <utility>
 class ppu_thread;
+class cpu_thread;
 namespace emucap_rpcs3::native_scheduler {
 bool enabled();
+bool service_cpu_events(cpu_thread&,std::string&);
 bool reserve(uint32_t id, int priority);
 bool command_ready(uint32_t id);
 bool start();
