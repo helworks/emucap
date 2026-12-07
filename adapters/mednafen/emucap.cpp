@@ -1884,8 +1884,8 @@ bool complete_native_core_refresh() {
   rearm_breakpoints();
   if (reply == CORE_REFRESH_LOAD_STATE || reply == CORE_REFRESH_LOAD_STATE_WITH_OUTPUT)
     reply_ok(id, reply == CORE_REFRESH_LOAD_STATE_WITH_OUTPUT
-        ? "{\"status\":\"completed\",\"output_history\":\"restored\"}"
-        : "{\"status\":\"completed\",\"output_history\":\"unavailable\"}");
+        ? "{\"status\":\"completed\",\"output_history\":\"restored\",\"frame_counter\":\"host_session\",\"frame_counter_rewound\":false}"
+        : "{\"status\":\"completed\",\"output_history\":\"unavailable\",\"frame_counter\":\"host_session\",\"frame_counter_rewound\":false}");
   else
     reply_ok(id, "{\"reset\":true}");
   freeze_spin_until_resume();
@@ -2572,8 +2572,8 @@ void handle_load_state(long id, const std::string& line) {
   // WS also distinguishes an exhausted/idle slice from an instruction-ready park.
   if (defer_native_core_refresh(id, output_history ? CORE_REFRESH_LOAD_STATE_WITH_OUTPUT
                                                  : CORE_REFRESH_LOAD_STATE)) return;
-  reply_ok(id, output_history ? "{\"status\":\"completed\",\"output_history\":\"restored\"}"
-                             : "{\"status\":\"completed\",\"output_history\":\"unavailable\"}");
+  reply_ok(id, output_history ? "{\"status\":\"completed\",\"output_history\":\"restored\",\"frame_counter\":\"host_session\",\"frame_counter_rewound\":false}"
+                             : "{\"status\":\"completed\",\"output_history\":\"unavailable\",\"frame_counter\":\"host_session\",\"frame_counter_rewound\":false}");
 }
 
 // 바이너리를 base64로 인코딩(screenshot PNG 응답용). 표준 알파벳, 패딩 포함.
