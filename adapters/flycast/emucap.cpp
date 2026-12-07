@@ -651,7 +651,12 @@ void contain_service_exception(const char* operation, const char* reason) noexce
 }
 
 bool normalize_sync_advance(long id, long& count) {
-	if (count < 1) count = 1;
+	// A zero/negative count is a caller error: never turn it into a one-frame advance
+	// that reports success with a count the caller did not request.
+	if (count < 1) {
+		reply_err(id, "bad_params", "frame count must be at least 1");
+		return false;
+	}
 	if (count <= MAX_SYNC_ADVANCE) return true;
 	char msg[192];
 	snprintf(msg, sizeof(msg),
