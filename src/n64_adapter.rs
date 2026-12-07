@@ -609,13 +609,27 @@ impl Mupen64PlusHost {
             self.frame_paused = false;
         }
         self.frozen = true;
+        // A frame-gate stop (screenshot, frame step) parks the CPU inside the frame callback
+        // after the last debugger update, so LAST_PC can name an earlier stop. Report the
+        // architectural PC that get_state observes at this boundary.
+        let pc = self.current_r4300_pc()?;
         Ok(json!({
             "status": "completed",
             "state": "frozen",
             "frame": self.public_frame(),
             "vi_count": VI_COUNT.load(Ordering::Acquire),
-            "pc": LAST_PC.load(Ordering::Acquire)
+            "pc": pc
         }))
+    }
+
+    fn current_r4300_pc(&self) -> N64Result<u32> {
+        let pc_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_PC) } as *const u32;
+        if pc_ptr.is_null() {
+            return Err(N64Error::BadState(
+                "Mupen64Plus returned a null R4300 PC pointer".into(),
+            ));
+        }
+        Ok(unsafe { *pc_ptr })
     }
 
     fn resume(&mut self, params: &Value) -> N64Result<Value> {
@@ -948,13 +962,16 @@ impl Mupen64PlusHost {
         }
 
         self.frozen = true;
+        // The frame gate parks the CPU after the last debugger update; report the architectural
+        // PC, as pause does, instead of the stale LAST_PC.
+        let pc = self.current_r4300_pc()?;
         Ok(json!({
             "status": "completed",
             "unit": unit,
             "count": count,
             "cpu": "r4300",
             "state": "frozen",
-            "pc": LAST_PC.load(Ordering::Acquire),
+            "pc": pc,
             "frame_before": if polling {public_before} else {frame_before},
             "input_polls_before":poll_before,
             "input_polls_after":poll::POLL_COUNT.load(Ordering::Acquire),
