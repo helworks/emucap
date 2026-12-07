@@ -189,6 +189,8 @@ pub struct Pcsx2Bridge<T> {
     controlled_start_generation: Option<String>,
     /// Current entry guarantee; any mutating request or running observation consumes it.
     initial_entry_active: bool,
+    /// Guest real-time clock pinned by the managed controlled-launch profile, read back from its INI.
+    controlled_rtc: Option<String>,
 }
 
 enum ContentSha1 {
@@ -263,6 +265,7 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             last_native_generation: 0,
             controlled_start_generation: None,
             initial_entry_active: false,
+            controlled_rtc: None,
         };
         bridge.host_api = bridge.read_u32_command(MSG_EMUCAP_VERSION, &[])?;
         if bridge.host_api != REQUIRED_HOST_API {
@@ -296,6 +299,7 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
         if !native_start_paused_ini(&ini) {
             return Err(Pcsx2BridgeError::BadParams("controlled entry native UI.StartPaused was not uniquely enabled".into()));
         }
+        self.controlled_rtc = native_fixed_rtc_ini(&ini);
         self.wait_for_native_paused_start(&generation, Instant::now() + Duration::from_secs(10))?;
         self.controlled_start_generation = Some(generation);
         self.initial_entry_active = true;
@@ -356,6 +360,13 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
                     "native_rpc_feature": false,
                     "setting": "UI.StartPaused",
                     "native_paused_readback": true
+                },
+                "real_time_clock": match &self.controlled_rtc {
+                    Some(value) => json!({
+                        "mode": "fixed", "value": value, "setting": "EmuCore.ManuallySetRealTimeClock",
+                        "reason": "controlled launches pin the guest clock so cold starts are repeatable; ordinary launches use host time"
+                    }),
+                    None => json!({"mode": "host"}),
                 }
             });
         }
@@ -1161,6 +1172,46 @@ impl<'a> SliceCursor<'a> {
 #[cfg(test)]
 #[path = "pcsx2_bridge_tests.rs"]
 mod tests;
+
+/// The pinned guest clock of a managed controlled-launch INI as an ISO-like local timestamp, or
+/// None when the profile keeps host time. Keys must appear once inside the single [EmuCore] section.
+pub(crate) fn native_fixed_rtc_ini(ini: &str) -> Option<String> {
+    let mut in_core = false;
+    let mut core_sections = 0;
+    let mut values: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for line in ini.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_core = line.eq_ignore_ascii_case("[EmuCore]");
+            if in_core {
+                core_sections += 1;
+            }
+        } else if in_core {
+            if let Some((key, value)) = line.split_once('=') {
+                values.entry(key.trim().to_ascii_lowercase()).or_default().push(value.trim().to_string());
+            }
+        }
+    }
+    let one = |key: &str| -> Option<String> {
+        match values.get(key).map(Vec::as_slice) {
+            Some([value]) => Some(value.clone()),
+            _ => None,
+        }
+    };
+    if core_sections != 1 || one("manuallysetrealtimeclock")?.as_str() != "true" {
+        return None;
+    }
+    let number = |key: &str| one(key)?.parse::<u32>().ok();
+    let (year, month, day) = (number("rtcyear")?, number("rtcmonth")?, number("rtcday")?);
+    let (hour, minute, second) = (number("rtchour")?, number("rtcminute")?, number("rtcsecond")?);
+    if year > 99 || !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(format!("{:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}", 2000 + year))
+}
 
 /// The native parser is case-insensitive; duplicate sections/keys cannot strengthen proof.
 fn native_start_paused_ini(ini: &str) -> bool {

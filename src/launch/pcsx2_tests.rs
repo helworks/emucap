@@ -259,6 +259,30 @@ fn pine_socket_paths_beyond_the_unix_limit_are_refused() {
 }
 
 #[test]
+fn controlled_start_pins_the_guest_clock_and_ordinary_launches_keep_host_time() {
+    let _lock = lock_env();
+    let _guard = EnvGuard::new(&["EMUCAP_EMU_HOME", "EMUCAP_PS2_BENCHMARK_LOG"]);
+    let temporary = tempfile::tempdir().unwrap();
+    std::env::set_var("EMUCAP_EMU_HOME", temporary.path().join("emulators"));
+    std::env::remove_var("EMUCAP_PS2_BENCHMARK_LOG");
+    let bios = temporary.path().join("bios.bin");
+    std::fs::write(&bios, b"bios").unwrap();
+    let normal = prepare_session(47870, &bios, 39001, None, false).unwrap();
+    let ordinary = std::fs::read_to_string(normal.data_root.join("inis/PCSX2.ini")).unwrap();
+    assert!(!ordinary.contains("ManuallySetRealTimeClock"));
+    assert!(!ordinary.contains("Rtc"));
+    let controlled = prepare_session(47870, &bios, 39001, None, true).unwrap();
+    let ini = std::fs::read_to_string(controlled.data_root.join("inis/PCSX2.ini")).unwrap();
+    let core = ini.split("[EmuCore]\n").nth(1).unwrap().split("\n[").next().unwrap();
+    for setting in ["ManuallySetRealTimeClock = true", "RtcYear = 20", "RtcMonth = 3", "RtcDay = 4",
+                    "RtcHour = 0", "RtcMinute = 0", "RtcSecond = 0"] {
+        assert!(core.contains(setting), "{setting} missing from [EmuCore]: {core}");
+    }
+    assert_eq!(crate::pcsx2_bridge::native_fixed_rtc_ini(&ini).as_deref(), Some("2020-03-04T00:00:00"));
+    assert_eq!(crate::pcsx2_bridge::native_fixed_rtc_ini(&ordinary), None);
+}
+
+#[test]
 fn controlled_start_and_benchmark_logging_are_native_ini_opt_ins() {
     let _lock = lock_env();
     let _guard = EnvGuard::new(&["EMUCAP_EMU_HOME", "EMUCAP_PS2_BENCHMARK_LOG"]);

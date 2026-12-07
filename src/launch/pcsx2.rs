@@ -365,6 +365,16 @@ fn prepare_session(
             )
         })?;
     let paused_setting = if start_frozen { "StartPaused = true\n" } else { "" };
+    // A controlled (start_frozen) launch must have repeatable initial conditions. PCSX2 seeds the
+    // CDVD real-time clock from host time, and that value reaches EE RAM within the first seconds,
+    // so two cold starts with identical input diverge. Pin it to PCSX2's own input-recording
+    // default date (2020-03-04 00:00:00) for controlled launches only; ordinary launches keep
+    // host time. The bridge reads the pinned value back and reports it in status.launch_start.
+    let rtc_settings = if start_frozen {
+        "ManuallySetRealTimeClock = true\nRtcYear = 20\nRtcMonth = 3\nRtcDay = 4\nRtcHour = 0\nRtcMinute = 0\nRtcSecond = 0\n"
+    } else {
+        ""
+    };
     let benchmark_logging = std::env::var_os("EMUCAP_PS2_BENCHMARK_LOG")
         .is_some_and(|value| value == "1");
     let logging_settings = if benchmark_logging {
@@ -376,7 +386,7 @@ fn prepare_session(
         "[UI]\n{paused_setting}SettingsVersion = 1\nSetupWizardIncomplete = false\nConfirmShutdown = false\nLanguage = en-US\n\n\
          [Folders]\nBios = {}\n\n\
          [Filenames]\nBIOS = {}\n\n\
-         [EmuCore]\nEnablePINE = true\nPINESlot = {}\nEnableDiscordPresence = false\n\n\
+         [EmuCore]\nEnablePINE = true\nPINESlot = {}\nEnableDiscordPresence = false\n{rtc_settings}\n\
          [SPU2/Output]\nOutputMuted = true\n{logging_settings}",
         bios_directory.display(),
         bios_name,

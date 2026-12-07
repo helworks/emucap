@@ -77,6 +77,13 @@ credential. Authentication candidates and their work are bounded, so a silent or
 peer cannot indefinitely prevent the managed bridge from connecting. The credential is internal to
 managed launch; users do not configure it.
 
+A controlled launch (`launch(..., start_frozen: true)`) pins the guest real-time clock to
+2020-03-04 00:00:00 (PCSX2's own input-recording default) through `EmuCore.ManuallySetRealTimeClock`,
+so two cold starts with identical input reach identical EE RAM; PCSX2 otherwise seeds the CDVD clock
+from host time and that value reaches guest memory. `status.launch_start.real_time_clock` reports the
+pinned value (`mode: "fixed"`). Ordinary launches keep host time (`mode: "host"` is not reported
+because they have no `launch_start`).
+
 There is no legacy shell launcher for this adapter. `bootstrap` and `launch_plan` report the Rust
 MCP `launch` tool as the only supported launch path.
 
