@@ -1,0 +1,28 @@
+emucap: keep the selected DMEM/IMEM bank fixed throughout repeated SP DMA.
+
+The offset wraps within 4 KiB. Libdragon clears a 320x240x16 Z buffer using
+40 transfers of 3840 bytes; advancing bit12 reads RSP instructions into depth.
+Both directions retain their original bank while offsets wrap.
+
+--- a/su.c
++++ b/su.c
+@@ -243,7 +243,8 @@
+         i = 0;
+         --count;
+         do {
+-            offC = (count*length + *CR[0x0] + i) & 0x00001FF8ul;
++            offC = (*CR[0x0] & 0x00001000ul) |
++                ((count*length + *CR[0x0] + i) & 0x00000FF8ul);
+             offD = (count*skip + *CR[0x1] + i) & 0x00FFFFF8ul;
+             i += 0x008;
+             if (offD > su_max_address) {
+@@ -283,7 +284,8 @@
+         i = 0;
+         --count;
+         do {
+-            offC = (count*length + *CR[0x0] + i) & 0x00001FF8ul;
++            offC = (*CR[0x0] & 0x00001000ul) |
++                ((count*length + *CR[0x0] + i) & 0x00000FF8ul);
+             offD = (count*skip + *CR[0x1] + i) & 0x00FFFFF8ul;
+             i += 0x000008;
+             if (offD > su_max_address)
