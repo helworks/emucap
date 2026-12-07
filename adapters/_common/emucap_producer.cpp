@@ -1762,17 +1762,67 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 			// only when the exec failed.
 			int fd = conn_fd_.load();
 			if (fd < 0) return err(id, "emulator_error", "no Control connection to hand over");
-			int flags = fcntl(fd, F_GETFD);
-			if (flags < 0 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) != 0)
-				return err(id, "emulator_error", "cannot keep the Control connection across exec");
+			const int flags = fcntl(fd, F_GETFD);
+			if (flags < 0)
+				return err(id, "emulator_error", "cannot inspect the Control connection for exec");
+			// Allocate the handoff and retain the old environment before any process effect.
 			std::string handoff = std::to_string(fd) + "," + std::to_string(id) + "," + std::to_string(frame) + ","
 				+ std::to_string(stop_epoch_.load() + 1) + "," + std::to_string(before) + ","
 				+ sha256_hex(file.data(), file.size()) + "," + path;
-			setenv("EMUCAP_PRODUCER_HANDOFF", handoff.c_str(), 1);
-			backend_.restart_for_load(payload, frame, error);
-			unsetenv("EMUCAP_PRODUCER_HANDOFF");
-			fcntl(fd, F_SETFD, flags);
-			return err(id, "emulator_error", "restart for load_state failed: " + error);
+			const char* previous = std::getenv("EMUCAP_PRODUCER_HANDOFF");
+			struct RestartHandoff {
+				int fd, flags;
+				bool present;
+				std::string previous;
+				bool descriptor_changed = false, environment_changed = false;
+				int restore() noexcept {
+					int failed = 0;
+					if (environment_changed) {
+						environment_changed = false;
+						const int result = present ? setenv("EMUCAP_PRODUCER_HANDOFF", previous.c_str(), 1)
+							: unsetenv("EMUCAP_PRODUCER_HANDOFF");
+						if (result != 0) failed |= 1;
+					}
+					if (descriptor_changed) {
+						descriptor_changed = false;
+						if (fcntl(fd, F_SETFD, flags) != 0) failed |= 2;
+					}
+					return failed;
+				}
+				~RestartHandoff() noexcept {
+					const int failed = restore();
+					if (failed) std::fprintf(stderr,
+						"[emucap] restart handoff cleanup failed during exception: environment=%d descriptor=%d\n",
+						(failed & 1) != 0, (failed & 2) != 0);
+				}
+			} guard{fd, flags, previous != nullptr, previous ? previous : ""};
+			if (fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) != 0)
+				return err(id, "emulator_error", "cannot keep the Control connection across exec");
+			guard.descriptor_changed = true;
+			if (setenv("EMUCAP_PRODUCER_HANDOFF", handoff.c_str(), 1) != 0) {
+				const int prepare_error = errno;
+				const int cleanup = guard.restore();
+				error = std::string("cannot prepare handoff environment: ") + std::strerror(prepare_error);
+				if (cleanup & 2) error += "; Control descriptor rollback failed";
+				return err(id, "emulator_error", error);
+			}
+			guard.environment_changed = true;
+			bool unknown_failure = false;
+			try {
+				backend_.restart_for_load(payload, frame, error);
+			} catch (const std::exception& exception) {
+				// Preserve execute()'s exception semantics: an unacknowledged stop is not frozen.
+				if (!halted_) frozen_ = false;
+				error = exception.what();
+			} catch (...) {
+				if (!halted_) frozen_ = false;
+				error = "unknown backend restart exception";
+				unknown_failure = true;
+			}
+			const int cleanup = guard.restore();
+			if (cleanup & 1) error += "; handoff environment rollback failed";
+			if (cleanup & 2) error += "; Control descriptor rollback failed";
+			return err(id, unknown_failure ? "internal_error" : "emulator_error", "restart for load_state failed: " + error);
 		}
 #endif
 		if (!backend_.load_state(payload, error)) return err(id, "emulator_error", error);

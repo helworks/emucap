@@ -11,3 +11,4 @@ for name in reject_regression input_transaction_test blocking_legacy_test entry_
   "$OUT/$name"
 done
 bash "$HERE/test-producer.sh"
+bash "$HERE/test-restart-handoff.sh"
