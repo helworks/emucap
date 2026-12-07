@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include "mcp_transaction.h"
+#include "native_replay.h"
 
 namespace emucap_rpcs3::mcp_replay_ingress {
 // Decode and reject unsupported ingress BEFORE acquiring the selected Common
@@ -8,8 +9,10 @@ namespace emucap_rpcs3::mcp_replay_ingress {
 inline bool prepare_restore(emucap_producer::Producer& producer,
     const std::vector<uint8_t>& bytes,uint64_t frame,
     emucap_producer::InputCommit& context,std::string& error) {
+  std::vector<uint8_t> raw;
+  if(!native_replay::admit_identity(bytes,frame,raw,error))return false;
   emucap_rpcs3_replay::Snapshot snapshot;
-  if(!emucap_rpcs3_replay::decode(bytes,snapshot,error))return false;
+  if(!emucap_rpcs3_replay::decode(raw,snapshot,error))return false;
   if(snapshot.frame!=frame){error="MCP bridge replay outer frame mismatch";return false;}
   uint64_t mask=0;
   for(const auto& event:snapshot.events){

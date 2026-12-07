@@ -31,6 +31,10 @@ bool observe_owned_replay_witness(const emucap_rpcs3::native_boundary::Frozen& b
     return borrow.verify(error)&&boundary.check(error);
 }
 class Rpcs3Backend : public emucap_producer::Backend {
+public:
+    bool capture_replay_identity(emucap_rpcs3_replay::identity::Identity& out,std::string& error) const {
+        return emucap_rpcs3_replay::identity::capture_runtime(content_,out,error);
+    }
 ''')
     one('\tbool save_state(std::vector<uint8_t>& bytes, std::string& error) override {\n', r'''    bool save_state(std::vector<uint8_t>& bytes, std::string& error) override {
         if(emucap_rpcs3::native_mcp_input::requested()) {
@@ -88,12 +92,19 @@ class Rpcs3Backend : public emucap_producer::Backend {
                 if(!g_producer){why="MCP replay Producer lifetime ended";return false;}
                 return emucap_rpcs3::mcp_replay_ingress::notify_validated(
                     emucap_rpcs3::mcp::gate(),*g_producer,borrow,receipt,why);
-            },error))throw std::runtime_error(error);
+            },error,[](emucap_rpcs3_replay::identity::Identity& out,std::string& why) {
+                if(!g_backend){why="RPC replay backend lifetime ended";return false;}
+                return g_backend->capture_replay_identity(out,why);
+            }))throw std::runtime_error(error);
     } else {
         emucap_rpcs3::native_replay::configure([]{return g_flips.load();},observe_replay_witness,
             [](uint64_t mask){g_backend->apply_input_raw(mask);},
             [](uint64_t mask){if(!g_producer)return false;g_producer->restore_input_override(mask);
-                return g_producer->notify_restore_validated();});
+                return g_producer->notify_restore_validated();},
+            [](emucap_rpcs3_replay::identity::Identity& out,std::string& why) {
+                if(!g_backend){why="RPC replay backend lifetime ended";return false;}
+                return g_backend->capture_replay_identity(out,why);
+            });
     }''')
     return text
 

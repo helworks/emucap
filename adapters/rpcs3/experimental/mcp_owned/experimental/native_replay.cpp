@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "stdafx.h"
 #include "native_replay.h"
+#include "native_spu_vertical.h"
 #include "native_scheduler.h"
 #include "native_mcp_input.h"
 #include "emucap_producer.h"
@@ -27,6 +28,7 @@ std::function<uint64_t()> frame_now;
 Capture capture;
 Held held;
 Validated validated;
+std::optional<identity::Identity> bound_identity;
 struct Key { uint64_t frame; Position position; };
 std::vector<Key> boundaries;
 size_t next_boundary = 0;
@@ -40,6 +42,7 @@ struct OwnedCallbacks {
   std::function<uint64_t()> frame;
   OwnedCapture capture;
   OwnedValidated validated;
+  CaptureIdentity identity;
 };
 struct OwnedRuntime {
   std::mutex configuration;
@@ -50,6 +53,47 @@ OwnedRuntime& owned_runtime(){static auto* value=new OwnedRuntime;return *value;
 std::shared_ptr<const OwnedCallbacks> owned_callbacks() {
   auto& runtime=owned_runtime();std::lock_guard lock(runtime.configuration);
   return runtime.callbacks; // mutex is RELEASED before ANY boundary/callback.
+}
+
+
+bool identity_now(identity::Identity& out,std::string& error) {
+  const auto callbacks=owned_callbacks();
+  const auto provider=native_mcp_input::requested()&&callbacks?callbacks->identity:CaptureIdentity{};
+  if(!provider){error="RPC replay actual artifact identity provider unavailable";return false;}
+  identity::Identity candidate;
+  try {
+    if(!provider(candidate,error)||!identity::valid(candidate,error)) {
+      if(error.empty())error="RPC replay artifact identity capture failed";
+      return false;
+    }
+  }catch(...){error="RPC replay artifact identity provider threw";return false;}
+  out=candidate;return true;
+}
+bool decode_bound(const std::vector<uint8_t>& bytes,uint64_t frame,identity::Identity& saved,
+                  Snapshot& snapshot,std::vector<uint8_t>& raw,std::string& error) {
+  identity::Identity actual;
+  if(!identity_now(actual,error)||!identity::unpack(bytes,actual,saved,snapshot,raw,error))return false;
+  if(snapshot.frame!=frame){error="RPC identity envelope outer frame mismatch";return false;}
+  return true;
+}
+bool current_bound(std::string& error) {
+  identity::Identity actual;
+  if(!bound_identity){error="RPC replay identity missing at event boundary";return false;}
+  return identity_now(actual,error)&&identity::equal(*bound_identity,actual,error);
+}
+
+
+template<class Operation> bool with_identity(const identity::Identity& expected,Operation operation,std::string& error) {
+  identity::Identity before,after;
+  if(!identity_now(before,error)||!identity::equal(expected,before,error))return false;
+  bool accepted=false;
+  try {accepted=operation();}
+  catch(...){
+    std::string post;(void)identity_now(after,post);
+    error="RPC identity-guarded callback threw";return false;
+  }
+  const bool held=identity_now(after,error)&&identity::equal(expected,after,error);
+  return accepted&&held;
 }
 
 bool same(const Key& a, const Key& b) {
@@ -72,23 +116,32 @@ void publish(Result state, std::string error = {}) {
   completion.notify_all();
 }
 bool evaluate_owned(native_boundary::Frozen& boundary,bool owner_ppu,std::string& error) {
+  if(!native_spu_vertical::capture_allowed(error))return false;
   auto callbacks=owned_callbacks();
   if(!callbacks){error="MCP owned replay callbacks missing";publish(Result::failed,error);return false;}
   auto& runtime=owned_runtime();
+  if(!current_bound(error)){publish(Result::failed,error);return false;}
   auto result=mcp::Replay::Step::failed;
   try {
-  result=runtime.replay.checkpoint_with_frame(mcp::gate(),boundary,[callbacks]{return callbacks->frame();},
+  const auto expected=*bound_identity;
+  result=runtime.replay.checkpoint_with_frame(mcp::gate(),boundary,[callbacks,&expected,&error]{
+      uint64_t frame=0;
+      if(!with_identity(expected,[&]{frame=callbacks->frame();return true;},error))throw std::runtime_error(error);
+      return frame;
+    },
     [&](const mcp::ReadBorrow& borrow,ObservedWitness& observed,std::string& why) {
-      return callbacks->capture(boundary,borrow,observed,why);
+      return with_identity(expected,[&]{return callbacks->capture(boundary,borrow,observed,why);},why);
     },
     [&](const mcp::ReadBorrow& borrow,const emucap_producer::InputReceipt& receipt,std::string& why) {
       if(!borrow.check(why))return false;
       // Initial Ready already retains its actual backend ControllerHold. CPU
       // targets publish a real handoff BEFORE Common notify/publication.
-      return owner_ppu?native_boundary::retain(boundary,receipt.target,why):boundary.actual(why);
+      return with_identity(expected,[&]{
+        return owner_ppu?native_boundary::retain(boundary,receipt.target,why):boundary.actual(why);
+      },why);
     },
     [&](const mcp::ReadBorrow& borrow,const emucap_producer::InputReceipt& receipt,std::string& why) {
-      return callbacks->validated(borrow,receipt,why);
+      return with_identity(expected,[&]{return callbacks->validated(borrow,receipt,why);},why);
     },error);
   }catch(...){(void)boundary.actual(error);error="MCP owned replay preparation/callback copy threw";}
   if(result==mcp::Replay::Step::failed) {
@@ -121,6 +174,9 @@ bool evaluate(native_boundary::Frozen& boundary, std::string& error) {
     error = "RPC replay checkpoint has no complete frozen observer contract";
     publish(Result::failed, error); return false;
   }
+  if(!current_bound(error)){
+    native_boundary::retain(boundary);publish(Result::failed,error);return false;
+  }
   const Key now{frame_now(), boundary.position};
   const auto outcome = journal.checkpoint(now.frame, now.position,
     [&](const Event& event, std::string& e) { return apply(boundary, event, e); },
@@ -145,19 +201,21 @@ bool evaluate(native_boundary::Frozen& boundary, std::string& error) {
   return true;
 }
 }
-void configure(std::function<uint64_t()> frame, Capture observer, Held input, Validated notify) {
+void configure(std::function<uint64_t()> frame, Capture observer, Held input, Validated notify, CaptureIdentity provider) {
   frame_now = std::move(frame); capture = std::move(observer);
   held = std::move(input); validated = std::move(notify);
+  (void)provider; // Identity-bound replay is admitted only by the selected owned MCP path.
 }
-bool configure_owned(std::function<uint64_t()> frame,OwnedCapture capture,OwnedValidated validated,std::string& error) {
+bool configure_owned(std::function<uint64_t()> frame,OwnedCapture capture,OwnedValidated validated,std::string& error,CaptureIdentity identity_provider) {
   if(!frame||!capture||!validated){error="incomplete MCP owned replay callbacks";return false;}
-  auto prepared=std::make_shared<const OwnedCallbacks>(OwnedCallbacks{std::move(frame),std::move(capture),std::move(validated)});
+  auto prepared=std::make_shared<const OwnedCallbacks>(OwnedCallbacks{std::move(frame),std::move(capture),std::move(validated),std::move(identity_provider)});
   auto& runtime=owned_runtime();std::lock_guard lock(runtime.configuration);
   if(runtime.callbacks){error="MCP owned replay callbacks already configured";return false;}
   runtime.callbacks=std::move(prepared);error.clear();return true;
 }
 bool begin_owned(native_boundary::Frozen& boundary,mcp::Target target,const std::vector<uint8_t>& bytes,
                  uint64_t frame,const emucap_producer::InputCommit& context,std::string& error) {
+  if(!native_spu_vertical::capture_allowed(error))return false;
   if(!native_mcp_input::requested()||!boundary.check(error)||!Emu.IsReady()){
     error="MCP owned replay requires actual Ready boundary before Guest execution";return false;
   }
@@ -166,49 +224,43 @@ bool begin_owned(native_boundary::Frozen& boundary,mcp::Target target,const std:
     std::lock_guard lock(publication);
     if(result!=Result::live){error="native replay unavailable for owned begin";return false;}
   } // No publication mutex while acquiring MCP/Context or invoking callbacks.
+  identity::Identity saved;Snapshot decoded;std::vector<uint8_t> raw;
+  if(!decode_bound(bytes,frame,saved,decoded,raw,error))return false;
   try {
-    if(!owned_runtime().replay.begin(mcp::gate(),boundary,target,bytes,frame,context,error))return false;
+    if(!owned_runtime().replay.begin(mcp::gate(),boundary,target,raw,frame,context,error))return false;
+    bound_identity=saved;
   }catch(...){(void)boundary.actual(error);error="MCP replay begin preparation threw";return false;}
   publish(Result::pending);return true;
 }
 bool save_owned(native_boundary::Frozen& boundary,mcp::Target target,std::vector<uint8_t>& bytes,std::string& error) {
-  bytes.clear();auto callbacks=owned_callbacks();
+  if(!native_spu_vertical::capture_allowed(error))return false;
+  auto callbacks=owned_callbacks();
   if(!native_mcp_input::requested()||!callbacks){error="MCP owned replay observer missing";return false;}
+  identity::Identity actual;
+  if(!identity_now(actual,error))return false;
   try {
-  return owned_runtime().replay.save(mcp::gate(),boundary,target,[callbacks]{return callbacks->frame();},
-    [&](const mcp::ReadBorrow& borrow,ObservedWitness& observed,std::string& why){
-      return callbacks->capture(boundary,borrow,observed,why);
-    },bytes,error);
-  }catch(...){(void)boundary.actual(error);bytes.clear();error="MCP owned replay save preparation threw";return false;}
+    return owned_runtime().replay.save_prepared(mcp::gate(),boundary,target,[&]{
+        uint64_t frame=0;
+        if(!with_identity(actual,[&]{frame=callbacks->frame();return true;},error))throw std::runtime_error(error);
+        return frame;
+      },
+      [&](const mcp::ReadBorrow& borrow,ObservedWitness& observed,std::string& why){
+        return with_identity(actual,[&]{return callbacks->capture(boundary,borrow,observed,why);},why);
+      },
+      [&](const mcp::ReadBorrow& borrow,const std::vector<uint8_t>& raw,std::vector<uint8_t>& encoded,std::string& why){
+        if(!borrow.verify(why))return false;
+        return with_identity(actual,[&]{return identity::pack(actual,raw,encoded,why);},why);
+      },bytes,error);
+  }catch(...){(void)boundary.actual(error);error="MCP owned replay save preparation threw";return false;}
 }
-bool begin(const std::vector<uint8_t>& bytes, uint64_t outer_frame, std::string& error) {
-  if(native_mcp_input::requested()) {
-    error="MCP replay begin requires its retained owner/context integration; unsupported before mutation";return false;
-  }
-  {
-    std::lock_guard<std::mutex> lock(publication);
-    if (result == Result::cancelled || result == Result::failed || result == Result::pending) {
-      error = "RPC native replay session is unavailable for begin"; return false;
-    }
-  }
-  if (!frame_now || !capture || !held || !validated) {
-    error = "RPC native replay callbacks have not been configured"; return false;
-  }
-  Snapshot decoded;
-  if (!decode(bytes, decoded, error) || decoded.frame != outer_frame) {
-    if (error.empty()) error = "RPC replay outer frame mismatch";
-    return false;
-  }
-  if (!journal.begin(bytes, outer_frame, error)) return false;
-  boundaries.clear(); next_boundary = 0;
-  for (const auto& event : decoded.events) {
-    Key key{event.frame, event.position};
-    if (boundaries.empty() || !same(boundaries.back(), key)) boundaries.push_back(key);
-  }
-  const Key target{decoded.frame, decoded.position};
-  if (boundaries.empty() || !same(boundaries.back(), target)) boundaries.push_back(target);
-  publish(Result::pending);
-  return true;
+bool admit_identity(const std::vector<uint8_t>& bytes,uint64_t frame,std::vector<uint8_t>& journal_bytes,std::string& error) {
+  identity::Identity saved;Snapshot snapshot;std::vector<uint8_t> raw;
+  if(!decode_bound(bytes,frame,saved,snapshot,raw,error))return false;
+  journal_bytes=std::move(raw);error.clear();return true;
+}
+
+bool begin(const std::vector<uint8_t>&,uint64_t,std::string& error) {
+  error="Identity-bound RPC replay requires the selected owned MCP begin path";return false;
 }
 bool record(Event event, std::string& error) {
   if(native_mcp_input::requested()) {
@@ -216,16 +268,15 @@ bool record(Event event, std::string& error) {
   }
   std::lock_guard<std::mutex> lock(publication);
   if (result == Result::failed || result == Result::cancelled) { error = failure.empty() ? "RPC replay cancelled" : failure; return false; }
+  const auto current=native_scheduler::checkpoint();
+  if(!frame_now||event.frame!=frame_now()||event.position.tick!=current.tick||
+     event.position.actor!=current.actor||event.position.sequence!=current.sequence){
+    error="RPC external input does not match the actual causal boundary";return false;
+  }
   return journal.record(std::move(event), error);
 }
-bool save(uint64_t frame, Position position, const ObservedWitness& observed,
-          std::vector<uint8_t>& bytes, std::string& error) {
-  if(native_mcp_input::requested()) {
-    error="MCP replay save requires same-owner witness/journal borrow; unsupported before output";return false;
-  }
-  std::lock_guard<std::mutex> lock(publication);
-  if (result == Result::failed || result == Result::cancelled) { error = failure.empty() ? "RPC replay cancelled" : failure; return false; }
-  return journal.save(frame, position, observed, bytes, error);
+bool save(uint64_t,Position,const ObservedWitness&,std::vector<uint8_t>&,std::string& error) {
+  error="Identity-bound RPC replay requires the selected owned MCP save path";return false;
 }
 std::vector<Event> events() {
   if(native_mcp_input::requested()) {
@@ -238,26 +289,30 @@ std::vector<Event> events() {
   std::lock_guard<std::mutex> lock(publication);return journal.events();
 }
 bool active() { return replay_active.load(std::memory_order_acquire); }
-static bool checkpoint_impl(ppu_thread& ppu, bool blocked) {
+template<class NativeCpu> static bool checkpoint_impl(NativeCpu& ppu, bool blocked) {
   if (!active()) return true;
   if(native_mcp_input::requested()) {
     std::string error;
     // No Gate/publication/configuration mutex spans visit's actual CPU/RSX
     // ACK. The frame getter is invoked later UNDER the acquired writer.
-    return (blocked?native_boundary::visit_wait:native_boundary::visit)(ppu,
-      [](native_boundary::Frozen& boundary,std::string& why){return evaluate_owned(boundary,true,why);},error);
+    native_boundary::Action work=[](native_boundary::Frozen& boundary,std::string& why){return evaluate_owned(boundary,true,why);};
+    return blocked?native_boundary::visit_wait(ppu,work,error):native_boundary::visit(ppu,work,error);
   }
   const auto p = native_scheduler::checkpoint();
   const Key now{frame_now(), {p.tick, p.actor, p.sequence}};
   if (next_boundary < boundaries.size() && before(now, boundaries[next_boundary])) return true;
   std::string error;
-  return (blocked ? native_boundary::visit_wait : native_boundary::visit)(ppu, [](native_boundary::Frozen& boundary, std::string& e) {
+  native_boundary::Action work=[](native_boundary::Frozen& boundary, std::string& e) {
     return evaluate(boundary, e);
-  }, error);
+  };
+  return blocked?native_boundary::visit_wait(ppu,work,error):native_boundary::visit(ppu,work,error);
 }
 bool checkpoint(ppu_thread& ppu) { return checkpoint_impl(ppu, false); }
 bool checkpoint_wait(ppu_thread& ppu) { return checkpoint_impl(ppu, true); }
+bool checkpoint(cpu_thread& source) {return checkpoint_impl(source,false);}
+bool checkpoint_wait(cpu_thread& source) {return checkpoint_impl(source,true);}
 bool initial_checkpoint(native_boundary::Frozen& boundary, std::string& error) {
+  if(!native_spu_vertical::capture_allowed(error))return false;
   if (!active()) return true;
   if(native_mcp_input::requested())return evaluate_owned(boundary,false,error);
   const Key now{frame_now(), boundary.position};
@@ -273,8 +328,12 @@ bool wait_until_target(std::string& error) {
 }
 bool restart(const std::vector<uint8_t>& bytes, uint64_t outer_frame,
              const std::string& content, std::string& error) {
-  Snapshot snapshot;
-  if (!decode(bytes, snapshot, error)) return false;
+  if(!native_mcp_input::requested()){error="Identity-bound RPC restart requires selected owned MCP";return false;}
+  Snapshot snapshot;identity::Identity saved;std::vector<uint8_t> raw;
+  if(!decode_bound(bytes,outer_frame,saved,snapshot,raw,error))return false;
+  identity::Digest target;
+  if(!identity::file(content,target,error))return false;
+  if(target!=saved.domains[0]){error="RPC restart target content differs from bound journal";return false;}
   if (snapshot.frame != outer_frame) { error = "RPC restart outer frame mismatch"; return false; }
 #ifdef _WIN32
   error = "RPC restart replay requires POSIX exec"; return false;

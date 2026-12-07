@@ -392,6 +392,25 @@ public:
     if(!writer.journal().save(frame,actual.stamp().position,observed,prepared,error)||!writer.verify(error))return false;
     bytes.swap(prepared);error.clear();return true; // noexcept owned-byte publication, no callback after swap.
   }
+  template<class Cut,class FrameNow,class Capture,class Prepare> bool save_prepared(Gate& gate,const Cut& cut,Target target,
+      FrameNow frame_now,Capture capture,Prepare prepare,std::vector<uint8_t>& bytes,std::string& error) {
+    if(cancelled_.load(std::memory_order_acquire)){error="MCP replay save cancelled";return false;}
+    Frame<Cut> actual{cut,cancelled_};Gate::Writer writer;
+    if(!gate.enter(actual,writer,error))return false;
+    const auto state=state_.load(std::memory_order_acquire);
+    if(!same(writer.target(),target)||state==State::pending||state==State::failed){
+      error="MCP replay save has no current complete journal/target";return false;
+    }
+    uint64_t frame=0;emucap_rpcs3_replay::ObservedWitness observed;
+    const auto read=writer.borrow().read();
+    if(!callback(writer,[&]{frame=frame_now();return true;},error)||
+       !callback(writer,[&]{return capture(read,observed,error);},error))return false;
+    std::vector<uint8_t> prepared;
+    if(!writer.journal().save(frame,actual.stamp().position,observed,prepared,error))return false;
+    std::vector<uint8_t> encoded;
+    if(!callback(writer,[&]{return prepare(read,prepared,encoded,error);},error)||!writer.verify(error))return false;
+    bytes.swap(encoded);error.clear();return true; // same writer/lifetimes through final byte publication.
+  }
   void cancel() noexcept {cancelled_.store(true,std::memory_order_release);}
   bool active()const noexcept{return !cancelled_.load(std::memory_order_acquire)&&state_.load(std::memory_order_acquire)==State::pending;}
   Target target()const noexcept {
