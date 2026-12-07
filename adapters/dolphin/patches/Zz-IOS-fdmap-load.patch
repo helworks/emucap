@@ -1,0 +1,17 @@
+diff --git a/Source/Core/Core/IOS/IOS.cpp b/Source/Core/Core/IOS/IOS.cpp
+--- a/Source/Core/Core/IOS/IOS.cpp
++++ b/Source/Core/Core/IOS/IOS.cpp
+@@ -910,6 +910,13 @@
+           break;
+         }
+       }
++      else
++      {
++        // emucap: a descriptor opened after the state was saved must not survive the load.
++        // Otherwise the next IOS_Open gets a different fd than in the saved timeline and a
++        // loaded state does not replay deterministically.
++        m_fdmap[i].reset();
++      }
+     }
+   }
+   else
