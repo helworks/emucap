@@ -341,7 +341,25 @@ void emucap_rpcs3_stop() {
 	g_backend->release_rsx();
 }
 
+// EMUCAP_VFS_BUILD_PREFLIGHT_V1_BEGIN
+extern "C" bool emucap_rpcs3_vfs_build_v1() {
+#ifdef EMUCAP_RPCS3_NATIVE_VFS_V1
+ return true;
+#else
+ return false;
+#endif
+}
+static void emucap_rpcs3_check_vfs_build_v1() {
+#ifndef EMUCAP_RPCS3_NATIVE_VFS_V1
+ if(std::getenv("EMUCAP_RPCS3_VFS_PROFILE")||std::getenv("EMUCAP_RPCS3_VFS_BASE")||
+    std::getenv("EMUCAP_RPCS3_VFS_HANDOFF"))
+  throw std::runtime_error("Native VFS profile requested from executable without compiled VFS ABI v1");
+#endif
+}
+// EMUCAP_VFS_BUILD_PREFLIGHT_V1_END
+
 void emucap_rpcs3_start(const std::string& content) {
+	emucap_rpcs3_check_vfs_build_v1();
 	if (g_producer) return;
 	const char* env = std::getenv("EMUCAP_CONTENT");
 	g_backend = std::make_unique<Rpcs3Backend>(env && env[0] ? std::string(env) : content);
