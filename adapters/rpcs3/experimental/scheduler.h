@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <cstdint>
+#include <array>
 #include <algorithm>
 #include <condition_variable>
 #include <limits>
@@ -15,6 +16,7 @@ namespace emucap_rpcs3 {
 class DeterministicScheduler {
 public:
   using Id = uint64_t;
+  enum class ActorClass : uint64_t { ppu=0, spu=1 };
   struct Position { uint64_t tick; Id actor; uint64_t sequence; };
   struct DeviceEvent { uint64_t domain, id, deadline; };
   using SemanticWords = std::vector<std::pair<std::string, uint64_t>>;
@@ -26,12 +28,13 @@ public:
   }
   // Creation is a causal guest operation. Reserve before starting its host thread;
   // once started, only the currently scheduled actor may create another actor.
-  bool reserve(Id id, int priority = 1001, bool runnable = true) {
+  bool reserve(Id id, int priority = 1001, bool runnable = true, ActorClass kind = ActorClass::ppu) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (cancelled_) return false;
     if (!id || actors_.count(id)) return fail("invalid or duplicate actor ID");
+    if (kind!=ActorClass::ppu && kind!=ActorClass::spu) return fail("unknown native actor class");
     if (started_ && !owned(active_)) return fail("creation outside scheduled actor");
-    auto it = actors_.emplace(id, Actor{priority}).first;
+    auto it = actors_.emplace(id, Actor{priority,kind}).first;
     if (!runnable) it->second.phase = Phase::dormant;
     ++sequence_;
     return true;
@@ -56,18 +59,21 @@ public:
   bool requires_handoff(Id id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto actor = actors_.find(id);
-    return !cancelled_ && actor != actors_.end() && native_admission_ && !actor->second.cleanup &&
-      std::find(native_window_.begin(), native_window_.end(), id) == native_window_.end();
+    return !cancelled_ && actor != actors_.end() && !eligible(id,actor->second);
   }
   Position position() const { std::lock_guard<std::mutex> lock(mutex_); return {now_, active_, sequence_}; }
   SemanticWords semantic_words() const {
     std::lock_guard<std::mutex> lock(mutex_);
     SemanticWords words;
     auto put = [&](std::string key, uint64_t value) { words.emplace_back(std::move(key), value); };
-    put("scheduler.format", 1); put("scheduler.tick", now_); put("scheduler.actor", active_);
+    put("scheduler.format", 2); put("scheduler.tick", now_); put("scheduler.actor", active_);
     put("scheduler.sequence", sequence_); put("scheduler.quantum", quantum_);
     put("scheduler.started", started_); put("scheduler.cancelled", cancelled_);
     put("scheduler.transaction.actor", transition_); put("scheduler.native_admission", native_admission_);
+    put("scheduler.spu_admission",spu_admission_);
+    for(size_t i=0;i<class_cursor_.size();++i) put("scheduler.class_cursor."+std::to_string(i),class_cursor_[i]);
+    put("scheduler.spu_window.count",spu_window_.size());
+    for(size_t i=0;i<spu_window_.size();++i)put("scheduler.spu_window."+std::to_string(i),spu_window_[i]);
     put("scheduler.native_queue.count", native_queue_.size());
     for (size_t i = 0; i < native_queue_.size(); ++i) put("scheduler.native_queue." + std::to_string(i), native_queue_[i]);
     put("scheduler.native_window.count", native_window_.size());
@@ -96,6 +102,7 @@ public:
     for (const auto& item : actors_) {
       const auto prefix = "scheduler.actor." + std::to_string(item.first) + ".";
       const auto& actor = item.second;
+      put(prefix+"class",static_cast<uint64_t>(actor.kind));
       put(prefix + "id", item.first); put(prefix + "priority", static_cast<uint64_t>(static_cast<int64_t>(actor.priority)));
       put(prefix + "phase", static_cast<uint64_t>(actor.phase)); put(prefix + "remaining", actor.remaining);
       put(prefix + "deadline", actor.deadline); put(prefix + "wake_result", static_cast<uint64_t>(actor.reason));
@@ -117,7 +124,7 @@ public:
     if (started_ && now_ && !owned(active_) && (!active_ || actors_.at(active_).thread != std::thread::id{}))
       return fail("native queue mutation outside scheduled actor");
     for (size_t i = 0; i < ids.size(); ++i) {
-      if (!actors_.count(ids[i])) return fail("unknown actor in native PPE window");
+      if (!actors_.count(ids[i]) || actors_.at(ids[i]).kind!=ActorClass::ppu) return fail("unknown or non-PPU actor in native PPE window");
       if (std::find(ids.begin(), ids.begin() + i, ids[i]) != ids.begin() + i) return fail("duplicate native PPE slot");
     }
     native_queue_ = ids;
@@ -125,6 +132,54 @@ public:
     native_admission_ = true;
     ++sequence_;
     return true;
+  }
+  // Caller publishes the ACTUAL Native group-eligible SPUs, not the PPE window.
+  // No host arrival or synthetic capacity can make an excluded SPU runnable.
+  bool native_spu_run_queue(const std::vector<Id>& ids) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(cancelled_)return false;
+    if(started_ && now_ && !owned(active_) && (!active_ || actors_.at(active_).thread!=std::thread::id{}))
+      return fail("SPU queue mutation outside scheduled actor");
+    for(size_t i=0;i<ids.size();++i) {
+      if(!actors_.count(ids[i]) || actors_.at(ids[i]).kind!=ActorClass::spu)
+        return fail("unknown or non-SPU actor in native SPU window");
+      if(std::find(ids.begin(),ids.begin()+i,ids[i])!=ids.begin()+i)return fail("duplicate native SPU slot");
+    }
+    spu_window_=ids;spu_admission_=true;++sequence_;return true;
+  }
+  // Native start, after cpu_init/status/stop removal, before host notify.
+  bool ready_spu(Id id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(cancelled_)return false;
+    if(started_&&!owned(active_))return fail("SPU start outside causal owner");
+    auto actor=actors_.find(id);
+    if(actor==actors_.end()||actor->second.kind!=ActorClass::spu||actor->second.phase!=Phase::dormant)
+      return fail("SPU start requires actual dormant registered actor");
+    actor->second.phase=Phase::ready;
+    if(std::find(spu_window_.begin(),spu_window_.end(),id)==spu_window_.end())spu_window_.push_back(id);
+    spu_admission_=true;++sequence_;return true;
+  }
+  // Called only AFTER actual cpu_return published Native group exit/join/wakes.
+  // STOP does not destroy the object; a later Native group_start may reuse it.
+  bool stop_spu(Id id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(cancelled_)return false;
+    if(!owned(id)||actors_.at(id).kind!=ActorClass::spu)return fail("SPU stop outside its causal owner");
+    if(transition_||delegate_phase_||!due_.empty()||!due_devices_.empty()||!delivering_devices_.empty())
+      return fail("SPU stop before logical wait/device delivery completed");
+    auto&actor=actors_.at(id);actor.phase=Phase::dormant;actor.deadline=forever;actor.remaining=0;
+    spu_window_.erase(std::remove(spu_window_.begin(),spu_window_.end(),id),spu_window_.end());
+    ++sequence_;dispatch(id);return true;
+  }
+  // Actual creator/destroyer frame owns the token; no async host retirement.
+  bool retire_inactive_spu(Id id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(cancelled_)return false;
+    if(!owned(active_))return fail("SPU destruction outside causal owner");
+    auto actor=actors_.find(id);
+    if(actor==actors_.end()||actor->second.kind!=ActorClass::spu||actor->second.phase!=Phase::dormant)
+      return fail("SPU destruction requires Native dormant actor");
+    actor->second.phase=Phase::done;release_joiners(id);++sequence_;return true;
   }
   // Native integration splits the transaction: charge while the CPU actor is
   // active, rotate/unregister native CPU state, commit handoff, then declare its
@@ -187,6 +242,29 @@ public:
     const auto found = devices_.find(key);
     if (found != devices_.end() && found->second.deadline == event.deadline) return true;
     devices_[key] = event; ++sequence_; expire_devices(); return true;
+  }
+  // Eligible in-opcode Native SPU byte event. Rejection mutates nothing.
+  bool begin_inline_dma5(Id source,DeviceEvent event) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(cancelled_||!owned(source)||actors_.at(source).kind!=ActorClass::spu||
+       transition_||delegate_phase_||!due_.empty()||!due_devices_.empty()||
+       !delivering_devices_.empty()||event.domain!=5||!event.id||
+       event.deadline!=now_||event.deadline==forever||sequence_>forever-2||
+       devices_.count({event.domain,event.id}))return false;
+    for(const auto& item:devices_)if(item.second.deadline<=now_)return false;
+    delivering_devices_.push_back(event);
+    sequence_+=2; // same-tick registration+claim, no callback/dispatch
+    return true;
+  }
+  // Rejection only: unrelated established Native capture protocols keep
+  // their own authority. This does not certify general quiescence.
+  bool dma5_idle_for_observation() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if(cancelled_)return false;
+    for(const auto& item:devices_)if(item.second.domain==5)return false;
+    for(const auto& item:due_devices_)if(item.domain==5)return false;
+    for(const auto& item:delivering_devices_)if(item.domain==5)return false;
+    return true;
   }
   std::vector<DeviceEvent> device_events(uint64_t domain) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -358,13 +436,7 @@ public:
     if (cancelled_) return false;
     if (!owned(id)) return fail("retirement outside scheduled actor");
     actors_.at(id).phase = Phase::done;
-    for (auto& item : actors_) {
-      if (item.second.join_target == id) {
-        item.second.join_target = 0;
-        item.second.phase = Phase::ready;
-        item.second.reason = Wake::signal;
-      }
-    }
+    release_joiners(id);
     ++sequence_;
     dispatch(id);
     return true;
@@ -411,8 +483,9 @@ public:
 private:
   enum class Phase : uint64_t { dormant = 0, ready = 1, running = 2, blocked = 3, done = 4 };
   struct Actor {
-    explicit Actor(int p) : priority(p) {}
+    explicit Actor(int p,ActorClass k=ActorClass::ppu) : priority(p),kind(k) {}
     int priority;
+    ActorClass kind=ActorClass::ppu;
     Phase phase = Phase::ready;
     std::thread::id thread;
     uint64_t deadline = forever, remaining = 0;
@@ -420,6 +493,17 @@ private:
     bool cleanup = false;
     Wake reason = Wake::cancelled;
   };
+  bool eligible(Id id,const Actor&actor) const {
+    if(actor.cleanup)return true;
+    if(actor.kind==ActorClass::spu)
+      return spu_admission_&&std::find(spu_window_.begin(),spu_window_.end(),id)!=spu_window_.end();
+    return !native_admission_||std::find(native_window_.begin(),native_window_.end(),id)!=native_window_.end();
+  }
+  void release_joiners(Id target) {
+    for(auto&item:actors_)if(item.second.join_target==target) {
+      item.second.join_target=0;item.second.phase=Phase::ready;item.second.reason=Wake::signal;
+    }
+  }
   bool owned(Id id) const {
     auto it = actors_.find(id);
     const bool physical = delegate_phase_ == 2 && delegate_source_ == id
@@ -463,8 +547,7 @@ private:
   bool has_ready_actor() const {
     for (const auto& item : actors_) {
       if (item.second.phase != Phase::ready) continue;
-      if (!native_admission_ || item.second.cleanup ||
-          std::find(native_window_.begin(), native_window_.end(), item.first) != native_window_.end()) return true;
+      if (eligible(item.first,item.second)) return true;
     }
     return false;
   }
@@ -491,6 +574,35 @@ private:
     active_ = 0;
     auto first = actors_.end(), next = actors_.end();
     auto choose = [&] {
+      if(spu_admission_) {
+        for(auto it=actors_.begin();it!=actors_.end();++it)
+          if(it->second.cleanup&&it->second.phase==Phase::ready){first=next=it;return;}
+        auto choose_class=[&](ActorClass kind) {
+          std::vector<Id> candidates;
+          if(kind==ActorClass::spu)candidates=spu_window_;
+          else if(native_admission_)candidates=native_window_;
+          else {
+            int priority=std::numeric_limits<int>::max();
+            for(const auto&item:actors_)if(item.second.kind==kind&&item.second.phase==Phase::ready)
+              priority=std::min(priority,item.second.priority);
+            for(const auto&item:actors_)if(item.second.kind==kind&&item.second.phase==Phase::ready&&item.second.priority==priority)
+              candidates.push_back(item.first);
+          }
+          const auto cursor=std::find(candidates.begin(),candidates.end(),class_cursor_[static_cast<size_t>(kind)]);
+          const size_t start=cursor==candidates.end()?0:(size_t(cursor-candidates.begin())+1)%candidates.size();
+          for(size_t offset=0;offset<candidates.size();++offset) {
+            const Id id=candidates[(start+offset)%candidates.size()];
+            auto it=actors_.find(id);
+            if(it==actors_.end()||it->second.phase!=Phase::ready)continue;
+            first=next=it;return true;
+          }
+          return false;
+        };
+        const auto previous=actors_.find(cursor);
+        const auto preferred=previous!=actors_.end()&&previous->second.kind==ActorClass::ppu?ActorClass::spu:ActorClass::ppu;
+        if(!choose_class(preferred))choose_class(preferred==ActorClass::ppu?ActorClass::spu:ActorClass::ppu);
+        return;
+      }
       if (native_admission_) {
         for (auto it = actors_.begin(); it != actors_.end(); ++it) {
           if (it->second.cleanup && it->second.phase == Phase::ready) {
@@ -510,7 +622,7 @@ private:
       }
       int priority = std::numeric_limits<int>::max();
       for (auto it = actors_.begin(); it != actors_.end(); ++it) {
-        if (it->second.phase != Phase::ready) continue;
+        if (it->second.phase != Phase::ready || !eligible(it->first,it->second)) continue;
         if (first == actors_.end() || it->second.priority < priority) {
           first = next = actors_.end();
           priority = it->second.priority;
@@ -535,6 +647,7 @@ private:
     auto selected = next != actors_.end() ? next : first;
     if (selected != actors_.end()) {
       active_ = selected->first;
+      class_cursor_[static_cast<size_t>(selected->second.kind)]=active_;
       selected->second.phase = Phase::running;
       selected->second.remaining = quantum_;
     }
@@ -544,6 +657,9 @@ private:
   std::condition_variable cv_;
   std::map<Id, Actor> actors_;
   std::vector<Id> native_window_;
+  std::vector<Id> spu_window_;
+  std::array<Id,2> class_cursor_{};
+  bool spu_admission_=false;
   std::vector<Id> native_queue_;
   std::vector<Id> due_;
   std::map<std::pair<uint64_t, uint64_t>, DeviceEvent> devices_;

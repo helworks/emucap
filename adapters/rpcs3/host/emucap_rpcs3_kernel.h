@@ -53,6 +53,7 @@ class References {
   struct Ppu { const void* address; std::uint32_t id; const void* next; };
   struct Queue { const void* address; std::uint32_t id; };
   std::vector<Ppu> ppus_;
+  std::vector<Ppu> spus_;
   std::vector<Queue> queues_;
   std::vector<Queue> lwmutexes_;
   std::vector<Queue> mutexes_;
@@ -68,8 +69,37 @@ public:
     for (const auto& p : ppus_)
       if (p.address == &ppu || p.id == id)
         return detail::fail(error, "duplicate PPU address or guest ID");
+    for (const auto& cpu : spus_)
+      if (cpu.address == &ppu) return detail::fail(error, "SPU address cannot be registered as PPU");
     ppus_.push_back({&ppu, id, ppu.next_cpu});
     error.clear();
+    return true;
+  }
+  template <typename NativeSpu>
+  bool add_spu(const NativeSpu& spu, std::string& error) {
+    const auto id = static_cast<std::uint32_t>(spu.id);
+    if (!id) return detail::fail(error, "SPU reference has no guest ID");
+    for (const auto& cpu : ppus_)
+      if (cpu.address == &spu) return detail::fail(error, "PPU address cannot be registered as SPU");
+    for (const auto& cpu : spus_)
+      if (cpu.address == &spu || cpu.id == id)
+        return detail::fail(error, "duplicate SPU address or guest ID");
+    spus_.push_back({&spu, id, spu.next_cpu});
+    error.clear(); return true;
+  }
+  bool append_spu_waiters(State& state, const void* first, std::string& error) const {
+    std::vector<std::uint32_t> order;
+    for (auto current = first; current;) {
+      const auto cpu = std::find_if(spus_.begin(), spus_.end(),
+          [current](const Ppu& value) { return value.address == current; });
+      if (cpu == spus_.end()) return detail::fail(error, "unknown or non-SPU waiter reference");
+      if (std::find(order.begin(), order.end(), cpu->id) != order.end())
+        return detail::fail(error, "cyclic SPU waiter queue");
+      order.push_back(cpu->id); current = cpu->next;
+    }
+    detail::word(state, "spu_waiter.count", order.size());
+    for (std::size_t i=0; i<order.size(); ++i)
+      detail::word(state, "spu_waiter."+std::to_string(i), order[i]);
     return true;
   }
   template <typename NativeQueue>
@@ -188,10 +218,8 @@ bool capture_event_queue(std::uint32_t id, const NativeQueue& queue,
   if (!id || id != queue.id) return detail::fail(error, "event queue guest ID mismatch");
   if (queue.type != 1 && queue.type != 2)
     return detail::fail(error, "unknown event queue type");
-  // SPU waiters require a separate typed SPU reference inventory. They cannot
-  // silently disappear or be treated as PPU nodes in this subset.
-  if (queue.sq) return detail::fail(error, "SPU event queue waiters are outside kernel subset");
   State state{ObjectKind::event_queue, id, {}};
+  detail::word(state, "schema", 2); // Adds ordered typed SPU queue, including explicit empty state.
   detail::word(state, "exists", queue.exists.load());
   detail::word(state, "protocol", static_cast<std::uint32_t>(queue.protocol));
   detail::word(state, "type", queue.type);
@@ -208,6 +236,7 @@ bool capture_event_queue(std::uint32_t id, const NativeQueue& queue,
     detail::word(state, prefix + "data3", std::get<3>(event));
   }
   if (!refs.append_waiters(state, queue.pq, error)) return false;
+  if (!refs.append_spu_waiters(state, queue.sq, error)) return false;
   output = std::move(state);
   error.clear();
   return true;
