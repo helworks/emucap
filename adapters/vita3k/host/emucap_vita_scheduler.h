@@ -80,7 +80,10 @@ public:
     void enter(int id) {
         if(!enabled_) return;
         std::unique_lock lock(mutex_);
-        cv_.wait(lock,[&] { return owner_==id || (!owner_ && next_locked()==id); });
+        // A logical UID is not physical ownership: callbacks may arrive on another host.
+        // Only the actual owner host may recurse before releasing the guest token.
+        cv_.wait(lock,[&] { return (owner_==id && owner_host_==std::this_thread::get_id())
+            || (!owner_ && next_locked()==id); });
         owner_=id; owner_host_=std::this_thread::get_id(); ++depth_; entries_[id].waiting=false;
     }
     void leave(int id) {

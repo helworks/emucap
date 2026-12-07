@@ -32,10 +32,13 @@
 #include <mutex>
 #include <filesystem>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <cstdio>
 #include <cerrno>
 #include <fstream>
 #include <sstream>
+#include <optional>
+#include <type_traits>
 
 #if __has_include("emucap_build_id.h")
 #include "emucap_build_id.h"
@@ -50,6 +53,7 @@ extern std::atomic<uint32_t> g_emucap_ctrl_buttons;
 extern void (*g_emucap_vblank_hook)();
 extern void (*g_emucap_entry_hook)();
 extern void (*g_emucap_render_begin_hook)();
+extern void (*g_emucap_render_capture_hook)(renderer::State&, DisplayState&);
 
 namespace {
 
@@ -79,6 +83,7 @@ using PixelStore = void (*)(unsigned, int);
 using ReadBuffer = void (*)(unsigned);
 
 using emucap_vita_replay::Event;
+static_assert(std::is_nothrow_move_constructible_v<Event>);
 std::vector<Event> g_journal;
 uint64_t g_frames=0, g_restore_frame=0, g_restore_witness=0;
 size_t g_restore_next=0;
@@ -190,10 +195,25 @@ public:
 			},
 			[this](uint64_t a, const uint8_t* in, size_t n) {
 				if (!valid_guest_range(emuenv_,a,n)) return false;
-				std::memcpy(Ptr<uint8_t>((Address)a).get(emuenv_.mem), in, n);
-                emuenv_.kernel.invalidate_jit_cache(Address(a),n);
-                if (replay_enabled() && !g_replaying)
-                    g_journal.push_back({g_frames,1,uint32_t(a),std::vector<uint8_t>(in,in+n)});
+                // Prepare all journal allocations without publishing an event or guest bytes.
+                std::optional<Event> pending;
+                if (replay_enabled() && !g_replaying) {
+                    pending.emplace(Event{g_frames,1,uint32_t(a),std::vector<uint8_t>(in,in+n)});
+                    g_journal.reserve(g_journal.size()+1);
+                }
+                const bool controlled=emucap_vita::scheduler().enabled();
+                // Under the retained controlled turn no CPU can execute here. Invalidation
+                // may allocate/throw: do it before RAM changes, retaining partial cache marks.
+                if (controlled) {
+                    emuenv_.kernel.invalidate_jit_cache(Address(a),n);
+                }
+                std::memcpy(Ptr<uint8_t>((Address)a).get(emuenv_.mem), in, n);
+                // Preserve the original Native order in the explicit uncontrolled profile.
+                if (!controlled) {
+                    emuenv_.kernel.invalidate_jit_cache(Address(a),n);
+                }
+                // Capacity is reserved and Event has a nonthrowing move: commit cannot allocate.
+                if (pending) g_journal.push_back(std::move(*pending));
                 return true;
 			}});
 	}
@@ -263,22 +283,56 @@ public:
         uint64_t recorded_frame=0,digest=0; std::vector<Event> events;
         if(!emucap_vita_replay::decode(data,recorded_frame,digest,events,error)) return false;
         if(recorded_frame!=frame) { error="Vita3K replay frame mismatch"; return false; }
-        const char* wrapper=std::getenv("EMUCAP_VITA3K_WRAPPER");
-        const char* base=std::getenv("EMUCAP_VITA3K_BASE_HOME");
-        if(!wrapper || !base) { error="Vita3K replay requires wrapper and base profile"; return false; }
-        const char* old=std::getenv("EMUCAP_VITA3K_RESTARTS");
-        const unsigned count=(old ? std::strtoul(old,nullptr,10) : 0)+1;
-        const std::string home=std::string(base)+"/restart-"+std::to_string(count);
-        std::error_code ec; std::filesystem::create_directories(home,ec);
-        if(ec) { error=ec.message(); return false; }
-        const std::string replay=home+".replay";
+        const char* wrapper_env=std::getenv("EMUCAP_VITA3K_WRAPPER");
+        const char* base_env=std::getenv("EMUCAP_VITA3K_BASE_HOME");
+        if(!wrapper_env || !*wrapper_env || !base_env || !*base_env) {
+            error="Vita3K replay requires wrapper and base profile"; return false;
+        }
+        // Environment updates must not invalidate the values used by this restart.
+        const std::string wrapper(wrapper_env), base(base_env);
+        struct SavedEnvironment { const char* name; bool present; std::string value; };
+        auto snapshot=[](const char* name) {
+            const char* value=std::getenv(name);
+            return SavedEnvironment{name,value!=nullptr,value ? value : ""};
+        };
+        const SavedEnvironment saved[]={snapshot("EMUCAP_VITA3K_REPLAY"),
+            snapshot("EMUCAP_VITA3K_RESTARTS"),snapshot("EMUCAP_GENERATION_HOME")};
+        auto restore_environment=[&]() {
+            bool restored=true;
+            for(const auto& entry:saved) {
+                const int result=entry.present ? setenv(entry.name,entry.value.c_str(),1)
+                    : unsetenv(entry.name);
+                if(result!=0) restored=false;
+            }
+            return restored;
+        };
+        const unsigned count=(saved[1].present ? std::strtoul(saved[1].value.c_str(),nullptr,10) : 0)+1;
+        const std::string restart_count=std::to_string(count);
+        const std::string home=base+"/restart-"+restart_count;
+        if(::mkdir(home.c_str(),0755)!=0) {
+            const int create_error=errno;
+            error=std::string("cannot create fresh Vita3K restart profile: ")+std::strerror(create_error);
+            return false;
+        }
+        // Both the journal and its writer temporary stay inside the exclusive profile.
+        // A sibling may be an existing operator checkpoint and must not be replaced.
+        const std::string replay=home+"/restart.replay";
         if(!emucap_producer::write_file_atomic(replay,data,error)) return false;
-        setenv("EMUCAP_VITA3K_REPLAY",replay.c_str(),1);
-        setenv("EMUCAP_VITA3K_RESTARTS",std::to_string(count).c_str(),1);
-        setenv("EMUCAP_GENERATION_HOME",home.c_str(),1);
-        execl(wrapper,wrapper,"--rom",content_.c_str(),static_cast<char*>(nullptr));
-        error=std::string("Vita3K restart exec failed: ")+std::strerror(errno);
-        unsetenv("EMUCAP_VITA3K_REPLAY"); return false;
+        if(setenv("EMUCAP_VITA3K_REPLAY",replay.c_str(),1)!=0
+            || setenv("EMUCAP_VITA3K_RESTARTS",restart_count.c_str(),1)!=0
+            || setenv("EMUCAP_GENERATION_HOME",home.c_str(),1)!=0) {
+            const int environment_error=errno;
+            const bool restored=restore_environment();
+            error=std::string("cannot prepare Vita3K restart environment: ")+std::strerror(environment_error);
+            if(!restored) error+="; environment rollback failed";
+            return false;
+        }
+        execl(wrapper.c_str(),wrapper.c_str(),"--rom",content_.c_str(),static_cast<char*>(nullptr));
+        const int exec_error=errno;
+        const bool restored=restore_environment();
+        error=std::string("Vita3K restart exec failed: ")+std::strerror(exec_error);
+        if(!restored) error+="; environment rollback failed";
+        return false;
     }
 	bool capture(FrameImage& image, std::string& error) override {
 		const std::lock_guard<std::mutex> lock(g_frame_mutex);
@@ -347,6 +401,42 @@ void emucap_vita3k_render_begin() {
     g_capture_ticket = g_capture_request;
 }
 
+// Called on the native render thread after queue submission. Vulkan does not use
+// FrameHost::swap_buffers(), so its completed surface needs its own readback.
+void emucap_vita3k_capture_vulkan(renderer::State& state, DisplayState& display) {
+    if (!g_producer || state.current_backend != renderer::Backend::Vulkan) return;
+    bool has_guest_framebuffer;
+    {
+        const std::lock_guard<std::mutex> lock(display.display_info_mutex);
+        has_guest_framebuffer = static_cast<bool>(display.next_rendered_frame.base);
+    }
+    if (!has_guest_framebuffer) {
+        // A boot vblank can precede sceDisplaySetFrameBuf. The completed render
+        // attempt must release its fence so the guest can create that first
+        // framebuffer. It has not presented an image: preserve both the real
+        // image cache and g_presented rather than publishing a synthetic frame.
+        const std::lock_guard<std::mutex> lock(g_frame_mutex);
+        g_capture_complete = std::max(g_capture_complete, g_capture_ticket);
+        g_frame_cv.notify_all();
+        return;
+    }
+    uint32_t width = 0, height = 0;
+    const auto pixels = state.dump_frame(display, width, height);
+    if (!width || !height || width > 4096 || height > 4096
+        || pixels.size() != static_cast<size_t>(width) * height) return;
+    std::vector<uint8_t> rgb(pixels.size() * 3);
+    const auto* rgba = reinterpret_cast<const uint8_t*>(pixels.data());
+    for (size_t i = 0; i < pixels.size(); ++i)
+        std::memcpy(rgb.data() + i * 3, rgba + i * 4, 3);
+    const std::lock_guard<std::mutex> lock(g_frame_mutex);
+    g_frame.width = width;
+    g_frame.height = height;
+    g_frame.rgb.swap(rgb);
+    ++g_presented;
+    g_capture_complete = std::max(g_capture_complete, g_capture_ticket);
+    g_frame_cv.notify_all();
+}
+
 void emucap_vita3k_start(EmuEnvState& emuenv) {
 	if (g_producer) return;
     g_emuenv = &emuenv;
@@ -375,12 +465,14 @@ void emucap_vita3k_start(EmuEnvState& emuenv) {
 	g_emucap_vblank_hook = emucap_vita3k_vblank;
 	g_emucap_entry_hook = emucap_vita3k_entry;
 	g_emucap_render_begin_hook = emucap_vita3k_render_begin;
+	g_emucap_render_capture_hook = emucap_vita3k_capture_vulkan;
 }
 
 void emucap_vita3k_stop() {
 	g_emucap_vblank_hook = nullptr;
 	g_emucap_entry_hook = nullptr;
 	g_emucap_render_begin_hook = nullptr;
+	g_emucap_render_capture_hook = nullptr;
 	if (g_producer) g_producer->stop();
 }
 

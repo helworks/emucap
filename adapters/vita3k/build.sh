@@ -44,7 +44,7 @@ mkdir -p "$SRC/vita3k/sdl-frontend/src"
 cp "$HERE"/host/*.cpp "$HERE"/host/*.h "$HERE/../_common/emucap_producer.h" \
   "$HERE/../_common/emucap_producer.cpp" "$HERE/../_common/emucap_front_auth.h" "$SRC/vita3k/sdl-frontend/src/"
 printf '#define EMUCAP_BUILD_ID "%s"\n' "$BUILD_ID" >"$SRC/vita3k/sdl-frontend/src/emucap_build_id.h"
-(cd "$SRC" && python3 "$HERE/host/apply-hooks.py" && python3 "$HERE/host/apply-det-hooks.py")
+(cd "$SRC" && python3 "$HERE/host/apply-hooks.py" && python3 "$HERE/host/apply-det-hooks.py" && python3 "$HERE/host/apply-capture-hooks.py" && python3 "$HERE/host/apply-usse-hooks.py")
 
 BUILD="$SRC/build-emucap"
 cmake -S "$SRC" -B "$BUILD" -G Ninja \

@@ -265,8 +265,9 @@ edit(rel,'    // report regular files as readable but not executable',
 rel='vita3k/renderer/src/batch.cpp'
 edit(rel,'struct FeatureState;\n',
      'struct FeatureState;\nvoid (*g_emucap_render_begin_hook)() = nullptr;\n')
-edit(rel,'        state.render_frame(display, gxm, mem);\n        state.swap_window();\n        state.async_flip_requested',
-     '        if (g_emucap_render_begin_hook) g_emucap_render_begin_hook();\n        state.render_frame(display, gxm, mem);\n        state.swap_window();\n        state.async_flip_requested')
+if 'if (g_emucap_render_begin_hook) g_emucap_render_begin_hook();' not in Path(rel).read_text():
+    edit(rel,'        state.render_frame(display, gxm, mem);\n        state.swap_window();\n        state.async_flip_requested',
+         '        if (g_emucap_render_begin_hook) g_emucap_render_begin_hook();\n        state.render_frame(display, gxm, mem);\n        state.swap_window();\n        state.async_flip_requested')
 
 # Managed replay has neutral analog axes unless explicit analog input is implemented.
 rel='vita3k/ctrl/src/ctrl.cpp'
