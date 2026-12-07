@@ -2701,7 +2701,11 @@ fn load_state_calls_savestate_load_with_path() {
         json!({"path": "/tmp/x.ppst"}),
     ));
     assert!(resp.ok, "{:?}", resp.error);
-    assert_eq!(resp.result.unwrap()["status"], "completed");
+    let result = resp.result.unwrap();
+    assert_eq!(result["status"], "completed");
+    // status.frame is the host-session VBlank count; a load restores guest state but never rewinds it.
+    assert_eq!(result["frame_counter_rewound"], false);
+    assert_eq!(result["frame_counter"], "host_session");
     assert_eq!(bridge.ws.calls[0].0, "savestate.load");
     assert_eq!(bridge.ws.calls[0].1["path"], "/tmp/x.ppst");
 }

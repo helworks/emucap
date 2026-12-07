@@ -195,7 +195,10 @@ impl<T: WsTransport> PpssppBridge<T> {
                 "native savestate.load did not confirm a frozen machine".into(),
             ));
         }
-        Ok(json!({ "path": path, "status": "completed", "state": "frozen" }))
+        // status.frame counts VBlanks of this host session and is not part of the savestate: the
+        // guest is restored, the counter keeps counting forward. Say so instead of leaving it implied.
+        Ok(json!({ "path": path, "status": "completed", "state": "frozen",
+                   "frame_counter": "host_session", "frame_counter_rewound": false }))
     }
 
     /// Power-cycle via `game.reset`. The emucap fork's headless build performs a *real* reboot on
