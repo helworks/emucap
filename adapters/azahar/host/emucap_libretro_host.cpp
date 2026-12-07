@@ -84,6 +84,9 @@ struct State {
 	retro_audio_callback audio_cb{};
 	bool has_audio_cb = false;
 	std::vector<retro_memory_descriptor> memory;
+	// retro_unserialize and retro_reset rebuild the core's MemorySystem (System::serialize runs
+	// Shutdown + Init), so pointers published through SET_MEMORY_MAPS at load_game dangle afterwards.
+	bool memory_map_stale = false;
 	bool shutdown = false;
 	int log_level = RETRO_LOG_WARN;
 };
@@ -330,21 +333,26 @@ public:
 			std::string name = base;
 			if (seen[name]++) name += "_" + std::to_string(seen[base] - 1);
 			const uint64_t start = d.start, size = d.len;
-			// Resolve the descriptor at access time: a loaded state may remap backing memory.
+			// The descriptor pointer is only valid until the core rebuilds its memory (load_state,
+			// reset); the core does not republish its memory map then.
 			auto find = [start]() -> uint8_t* {
+				if (g.memory_map_stale) return nullptr;
 				for (const auto& m : g.memory)
 					if (m.start == start && m.ptr) return static_cast<uint8_t*>(m.ptr) + m.offset;
 				return nullptr;
 			};
 			regions_.push_back({name, size, true, true,
-				[find, size](uint64_t a, uint8_t* out, size_t n) {
+				[find, start, size](uint64_t a, uint8_t* out, size_t n) {
+					if (a > size || n > size - a) return false;
+					// Read through the current process view, which always follows the live MemorySystem.
+					if (g.exports.read_vaddr) return g.exports.read_vaddr((uint32_t)(start + a), out, n) == n;
 					uint8_t* p = find();
-					if (!p || a > size || n > size - a) return false;
+					if (!p) return false;
 					std::memcpy(out, p + a, n);
 					return true;
 				},
 				[find, size](uint64_t a, const uint8_t* in, size_t n) {
-					uint8_t* p = find();
+					uint8_t* p = find();  // null after load_state/reset: the write fails instead of hitting freed memory
 					if (!p || a > size || n > size - a) return false;
 					std::memcpy(p + a, in, n);
 					return true;
@@ -403,6 +411,7 @@ public:
 	}
 	bool load_state(const std::vector<uint8_t>& data, std::string& error) override {
 		if (data.size() < 2) { error = "savestate payload is truncated"; return false; }
+		g.memory_map_stale = true;  // set before: a failed unserialize may already have rebuilt memory
 		if (!g.core.unserialize(data.data(), data.size() - 2)) { error = "retro_unserialize failed"; return false; }
 		g.buttons = (uint16_t)(data[data.size() - 2] | data[data.size() - 1] << 8);
 		g.frame_fresh = false;
@@ -415,7 +424,7 @@ public:
 		return true;
 	}
 	bool supports_reset() const override { return true; }
-	bool reset(std::string&) override { g.core.reset(); g.frame_fresh = false; return true; }
+	bool reset(std::string&) override { g.memory_map_stale = true; g.core.reset(); g.frame_fresh = false; return true; }
 	std::vector<std::string> active_exceptions() const override {
 		return {"azahar.execution.instruction-step-absent", "azahar.input-hold.port-zero-only", "azahar.state-load.external-media"};
 	}

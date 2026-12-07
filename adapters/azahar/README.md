@@ -49,7 +49,9 @@ card the title writes to.
 - `screenshot` is the core's default stacked layout (400x480: top screen above the bottom screen).
 - Optional `EMUCAP_FRAME_STREAM=<file or FIFO>` appends every presented frame (same layout, RGB24) with a 56-byte header (`EFS1`, size, format, guest frame, monotonic/realtime ns, drop count); a bounded queue drops frames rather than block the emulator. Unset: no effect.
 - Memory: `fcram` (physical FCRAM, offset-based, batch-readable), `vaddr` (current process
-  virtual space, read-only, unmapped bytes fail the read), `vram` (from the libretro memory map).
+  virtual space, read-only, unmapped bytes fail the read), `vram` (from the libretro memory map;
+  reads go through the live process view, writes use the published map and fail after the first
+  `load_state` or `reset`, because the core rebuilds its memory without republishing the map).
 - `get_state` reports ARM11 `cpu.r0`..`cpu.r14`, `cpu.pc`, `cpu.cpsr` per core (`arm11` is the
   application core).
 - Savestates are the core's `retro_serialize` payload plus the held buttons. Serialization drains
