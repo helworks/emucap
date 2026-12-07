@@ -82,6 +82,8 @@ using SOCKET = int;
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/Present.h"
+#include "Common/IOFile.h"
+#include <cstring>
 #include "VideoCommon/VideoBackendBase.h"
 
 namespace EmuCap
@@ -1991,6 +1993,25 @@ picojson::object LoadState(Core::System& system, const picojson::object& p)
   const std::string path = path_value->second.get<std::string>();
   if (!File::IsFile(path))
     return Fail("bad_params", "savestate path is not a file");
+  {
+    // Dolphin's own header reader trusts length fields (legacy LZO path) and can abort the process
+    // on a malformed file. Accept only a current-format state for the running content.
+    File::IOFile f(path, "rb");
+    State::StateHeaderLegacy legacy{};
+    State::StateHeaderVersion version{};
+    const u64 size = f.GetSize();
+    if (!f.IsOpen() || !f.ReadArray(&legacy, 1) || !f.ReadArray(&version, 1))
+      return Fail("bad_params", "file is too short to be a Dolphin savestate");
+    if (legacy.lzo_size != 0)
+      return Fail("bad_params",
+                  "not a current-format Dolphin savestate (legacy LZO header or foreign file)");
+    if (version.version_string_length > 1024 ||
+        sizeof(legacy) + sizeof(version) + version.version_string_length > size)
+      return Fail("bad_params", "Dolphin savestate header is malformed");
+    if (std::strncmp(SConfig::GetInstance().GetGameID().c_str(), legacy.game_id,
+                     sizeof(legacy.game_id)) != 0)
+      return Fail("bad_params", "savestate belongs to different content");
+  }
   const auto result = State::LoadAsSynchronous(system, path);
   if (result == State::LoadResult::Unrecoverable)
   {
