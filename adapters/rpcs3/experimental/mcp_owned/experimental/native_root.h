@@ -94,6 +94,8 @@ struct Family {
   uint64_t generation=0, words=0;
   uint64_t raw_index=0;
   bool typed_capture=false;
+  bool canonical_eligible=false; // Contextual class eligibility, never global admission.
+  bool operator==(const Family&) const=default;
 };
 struct Status {
   uint64_t generation=0, capture_serial=0, raw_count=0, typed_count=0;
@@ -105,6 +107,7 @@ struct Status {
   std::vector<std::string> missing_contracts;
   std::vector<std::string> verified_provenance_negatives;
   std::string admission_error;
+  bool operator==(const Status&) const=default;
 };
 // Actual production guard used by write_trace; dependent types allow a real
 // RawFrame/Gate fixture without importing Native CPU/renderer definitions.

@@ -35,9 +35,10 @@ struct NoUSBUnavailable {
   template<class Callback>bool check(Callback,const Status&,std::string&){return false;}
 };
 #endif
-bool capture(uint64_t generation,const std::function<bool()>& frozen,
+static bool capture_impl(uint64_t generation,const std::function<bool()>& frozen,
              const observe::Partial& captured,Status& output,std::string& error,
-             const NativeIdentityCut* cut,native_lifecycle::NativeRawFrame* raw_frame) {
+             const NativeIdentityCut* cut,native_lifecycle::NativeRawFrame* raw_frame,
+             fxo_admission::ClassContext* context) {
   output={};
   if(!generation||!captured.capture_complete||!captured.capture_serial||
      captured.capture_generation!=generation) {
@@ -99,13 +100,16 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
       // These are successful individual typed helper calls performed by the
       // current inventory capture, never a reconstructed aggregate hash/count.
       if(status.status!="captured"||!status.words)continue;
+      // These two classes have ONLY the live Frames contextual producer. A
+      // count/status/receipt cannot impersonate either typed class projection.
+      if(status.family=="named_thread<usb_handler_thread>"||status.family=="named_thread<watchdog_t>")return false;
       if(!typed.emplace(status.family,status.words).second)return false;
       proofs.push_back({status.family,captured.capture_generation,status.words,true});
     }
     return true;
   };
   if(!measured(captured.own_fields_status)||!measured(captured.service_status)) {
-    error="duplicate actual typed Root capture receipt";return false;
+    error="duplicate or untrusted actual typed Root capture receipt";return false;
   }
   if(captured.lifecycle) {
     const lifecycle_state::Origin expected{captured.identity_origin.generation,
@@ -173,15 +177,27 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   result.raw_count=raw.size();
   for(size_t index=0;index<raw.size();++index) {
     const auto found_identity=exact.find(index);
-    const std::string& name=found_identity==exact.end()?raw[index]:found_identity->second->family;
+    const std::string name=found_identity==exact.end()?raw[index]:found_identity->second->family; // owned across contextual verifier callbacks
     if(captured.exact_identity_complete&&raw[index]=="logged_t"&&found_identity==exact.end()) {
       error="raw diagnostic FXO entry has no exact identity";return false;
     }
-    const auto rule=fxo_admission::classify(name);
+    auto rule=fxo_admission::classify(name);
+    uint64_t contextual_words=0;
+#ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
+    if(context&&!fxo_admission::classify(name,*context,generation,captured.capture_serial,
+        rule,contextual_words,error))return false;
+#else
+    (void)context;
+#endif
     Family row;row.name=name;row.raw_name=raw[index];row.raw_index=index;
     row.generation=captured.capture_generation;
     const auto found=typed.find(name);
     if(found!=typed.end()){row.typed_capture=true;row.words=found->second;}
+    if(contextual_words) {
+      if(found!=typed.end()){error="duplicate contextual class projection";return false;}
+      row.typed_capture=true;row.canonical_eligible=true;row.words=contextual_words;
+      ++result.typed_count;
+    }
     switch(rule.kind) {
     case fxo_admission::Kind::projected:
       row.category="projected";
@@ -226,6 +242,11 @@ bool capture(uint64_t generation,const std::function<bool()>& frozen,
   }
   if(!guard.check(error))return false;
   output=std::move(result);error.clear();return true;
+}
+bool capture(uint64_t generation,const std::function<bool()>& frozen,
+    const observe::Partial& captured,Status& output,std::string& error,
+    const NativeIdentityCut* cut,native_lifecycle::NativeRawFrame* raw_frame) {
+  return capture_impl(generation,frozen,captured,output,error,cut,raw_frame,nullptr);
 }
 static bool write_trace_impl(native_class_collection::Frames* collected,const Status& status,uint64_t tick,uint64_t actor,uint64_t sequence,
                  const std::string& path,std::string& error,native_lifecycle::NativeRawFrame* raw_frame
@@ -328,15 +349,21 @@ static bool write_trace_impl(native_class_collection::Frames* collected,const St
   const auto held=[&](std::string& why){
 #ifdef EMUCAP_RPCS3_CLASS_COLLECTION_V1
     if(collected) {
+      auto* context=collected->policy(why);
+      if(!context||!context->rows(status,why))return false;
       if(!collected->selected(why)||!collected->bound(status.generation,status.capture_serial,status.collected_payloads,why))return false;
       const bool accepted=collected->check([&]{return diagnostic_held(why);},why);
       const bool retained=collected->bound(status.generation,status.capture_serial,status.collected_payloads,why);
-      return accepted&&retained;
+      return accepted&&retained&&context->rows(status,why);
     }
 #else
     (void)collected;
 #endif
     if(!status.collected_payloads.empty()){why="Root collecting payload requires live frames";return false;}
+    for(const auto& row:status.families)if(row.canonical_eligible||
+        ((row.name=="named_thread<usb_handler_thread>"||row.name=="named_thread<watchdog_t>")&&row.typed_capture)) {
+      why="Root contextual typed row requires live frames";return false;
+    }
     return diagnostic_held(why);
   };
   return publish_retained(held,[&]{
@@ -381,13 +408,17 @@ static bool write_trace_impl(native_class_collection::Frames* collected,const St
     row.set("raw_index",Json(static_cast<unsigned long long>(family.raw_index)));
     row.set("reason",Json(family.reason));row.set("generation",Json(static_cast<unsigned long long>(family.generation)));
     row.set("words",Json(static_cast<unsigned long long>(family.words)));row.set("typed_capture",Json(family.typed_capture));
+    row.set("canonical_eligible",Json(family.canonical_eligible));
     families.push(std::move(row));
   }
   root.set("families",families);
   Json collected_values=Json::array();
   for(const auto& payload:status.collected_payloads) {
     Json row=Json::object();row.set("family",Json(payload.family));
-    row.set("canonical_eligible",Json(false));row.set("alias_closure",Json("pending_parent_proof"));
+    const auto family=std::find_if(status.families.begin(),status.families.end(),[&](const auto& f){return f.name==payload.family;});
+    const bool eligible=family!=status.families.end()&&family->canonical_eligible;
+    row.set("canonical_eligible",Json(eligible));
+    row.set("alias_closure",Json(eligible?"retained_class_registry":"pending_parent_proof"));
     auto words=Json::array();
     for(const auto& word:payload.words) {
       auto item=Json::object();item.set("key",Json(word.first));
@@ -451,13 +482,16 @@ bool capture_collected(uint64_t generation,const std::function<bool()>& frozen,c
     native_lifecycle::NativeRawFrame* raw) {
   output={};
   if(!collected.selected(error)||!cut||!collected.bound(*cut,source,error))return false;
+  auto* context=collected.policy(*cut,source,error);
+  if(!context)return false;
   // Root can only consume the payload with its SAME live producer frame.
   const auto retained=[&]{return collected.check([&]{return frozen&&frozen();},error);};
   Status candidate;
-  if(!capture(generation,retained,source,candidate,error,cut,raw))return false;
+  if(!capture_impl(generation,retained,source,candidate,error,cut,raw,context))return false;
   if(!collected.check([&]{return true;},error)||!collected.bound(*cut,source,error))return false;
   candidate.collected_payloads=collected.payloads();
   if(!collected.bound(candidate.generation,candidate.capture_serial,candidate.collected_payloads,error))return false;
+  if(!context->rows(candidate,error))return false;
   output=std::move(candidate);return true;
 }
 bool write_trace_collected(native_class_collection::Frames& collected,const Status& status,uint64_t tick,uint64_t actor,uint64_t sequence,
