@@ -47,6 +47,12 @@ the matched guest-memory access and schedules the debugger stop after injection 
 invalidating a translation block under that lock. Ordinary MTTCG watchpoints likewise retranslate
 one instruction without invalidating the translation block that is still executing. Without those
 guards, a valid stack watchpoint can abort or stall the host instead of reporting a debugger stop.
+A controlled (`start_frozen: true`) launch starts the guest real-time clock at the fixed instant
+`2024-01-01T00:00:00` (`-rtc clock=vm,base=...`) instead of the host time, so two controlled cold
+boots with the same inputs are identical; ordinary launches keep the host-time RTC. For identical
+cold boots the inventory must also contain `xemu_eeprom.bin`: without it xemu generates a new EEPROM
+per launch. `status.launch_start.real_time_clock` and `status.launch_start.eeprom`
+(`source: inventory|generated`, `pinned`, `initial_sha256`) declare both.
 xemu always starts with `-S`;
 `start_frozen: true` preserves that
 pre-first-instruction boundary, while an ordinary launch resumes only after both endpoints pass the

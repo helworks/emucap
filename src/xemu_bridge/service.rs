@@ -154,6 +154,11 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             } else {
                 Value::Null
             },
+            "real_time_clock": real_time_clock_value(std::env::var("EMUCAP_XEMU_RTC_BASE").ok().as_deref()),
+            "eeprom": eeprom_value(
+                std::env::var("EMUCAP_XEMU_EEPROM_SOURCE").ok().as_deref(),
+                self.machine_identity.eeprom_initial_sha256.as_deref(),
+            ),
         })
     }
 
@@ -611,5 +616,24 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         self.drain_gdb_stops(false)?;
         let frame = self.extension_status()?["frame-boundary"].clone();
         Ok(json!({"status":"completed", "state":"frozen", "frame":frame}))
+    }
+}
+
+/// Guest RTC origin as set by the managed launcher: a fixed instant for controlled launches (so two
+/// controlled cold boots are identical), host time otherwise. Unknown when not launched by emucap.
+pub(super) fn real_time_clock_value(base: Option<&str>) -> Value {
+    match base {
+        Some("host_time_at_launch") => json!({"clock": "vm", "base": "host_time_at_launch", "fixed": false}),
+        Some(base) => json!({"clock": "vm", "base": base, "fixed": true}),
+        None => Value::Null,
+    }
+}
+
+/// Generation EEPROM identity: "inventory" bytes are the same on every launch (pinned); a
+/// "generated" EEPROM differs per launch, so controlled cold boots are then not identical.
+pub(super) fn eeprom_value(source: Option<&str>, initial_sha256: Option<&str>) -> Value {
+    match source {
+        Some(source) => json!({"source": source, "pinned": source == "inventory", "initial_sha256": initial_sha256}),
+        None => Value::Null,
     }
 }

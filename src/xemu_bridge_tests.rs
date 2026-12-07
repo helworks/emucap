@@ -1956,3 +1956,17 @@ fn overwriting_a_copied_container_never_deletes_its_original_snapshot() {
         new
     );
 }
+
+#[test]
+fn launch_start_declares_the_rtc_origin_and_eeprom_source() {
+    use super::service::{eeprom_value, real_time_clock_value};
+    assert_eq!(real_time_clock_value(Some("2024-01-01T00:00:00"))["fixed"], true);
+    assert_eq!(real_time_clock_value(Some("2024-01-01T00:00:00"))["base"], "2024-01-01T00:00:00");
+    assert_eq!(real_time_clock_value(Some("host_time_at_launch"))["fixed"], false);
+    assert!(real_time_clock_value(None).is_null());
+    let pinned = eeprom_value(Some("inventory"), Some(&"7".repeat(64)));
+    assert_eq!(pinned["pinned"], true);
+    assert_eq!(pinned["initial_sha256"], "7".repeat(64));
+    assert_eq!(eeprom_value(Some("generated"), None)["pinned"], false);
+    assert!(eeprom_value(None, None).is_null());
+}

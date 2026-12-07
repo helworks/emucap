@@ -275,6 +275,29 @@ fn reserve_backend_ports() -> io::Result<BackendPorts> {
     })
 }
 
+/// Guest real-time-clock start for controlled launches. A controlled (start_frozen) launch must boot
+/// identically every time, so its RTC starts at this fixed instant instead of the host clock (the
+/// same epoch as the Xenia deterministic mode). Ordinary launches keep the host-time RTC.
+pub(crate) const CONTROLLED_RTC_BASE: &str = "2024-01-01T00:00:00";
+
+pub(crate) fn rtc_argument(start_frozen: bool) -> String {
+    if start_frozen {
+        format!("clock=vm,base={CONTROLLED_RTC_BASE}")
+    } else {
+        "clock=vm".to_string()
+    }
+}
+
+/// Where the generation EEPROM comes from: the operator inventory (pinned, identical bytes on every
+/// launch) or xemu's own generator (new contents per launch).
+pub(crate) fn eeprom_source(firmware: &FirmwareInventory) -> &'static str {
+    if firmware.eeprom_template.is_some() {
+        "inventory"
+    } else {
+        "generated"
+    }
+}
+
 fn emulator_spec(
     launch: &Launch<'_>,
     prepared: &PreparedGeneration,
@@ -297,7 +320,7 @@ fn emulator_spec(
         .arg("-accel")
         .arg("tcg,thread=single")
         .arg("-rtc")
-        .arg("clock=vm")
+        .arg(rtc_argument(launch.start_frozen))
         .arg("-icount")
         .arg(format!(
             "shift={},align=off,sleep=off",
@@ -343,6 +366,11 @@ fn bridge_spec(
             &prepared.hdd_template_identity.sha256,
         )
         .env("EMUCAP_XEMU_EEPROM_INITIAL_SHA256", &eeprom_identity.sha256)
+        .env("EMUCAP_XEMU_EEPROM_SOURCE", eeprom_source(launch.firmware))
+        .env(
+            "EMUCAP_XEMU_RTC_BASE",
+            if launch.start_frozen { CONTROLLED_RTC_BASE } else { "host_time_at_launch" },
+        )
         .env("EMUCAP_XEMU_HDD_PATH", prepared.hdd.to_string_lossy())
         .env("EMUCAP_XEMU_EEPROM_PATH", prepared.eeprom.to_string_lossy())
         .env("EMUCAP_NATIVE_DEBUG_TOKEN", native_debug_token)

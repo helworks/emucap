@@ -325,3 +325,48 @@ fn generation_ids_cannot_escape_the_managed_root() {
     let error = prepare_generation(&launch).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
+
+#[test]
+fn controlled_launch_pins_the_guest_rtc_and_ordinary_launch_keeps_host_time() {
+    assert_eq!(rtc_argument(true), "clock=vm,base=2024-01-01T00:00:00");
+    assert_eq!(rtc_argument(false), "clock=vm");
+    let temporary = TempDir::new().unwrap();
+    let firmware_root = temporary.path().join("firmware");
+    fs::create_dir(&firmware_root).unwrap();
+    let firmware = firmware_fixture(&firmware_root, true);
+    let failure = temporary.path().join("failure.json");
+    let runtime = RuntimeEnv {
+        launch_id: "launch-01RTC",
+        adapter_failure_path: &failure,
+    };
+    for start_frozen in [true, false] {
+        let mut launch = launch_fixture(&temporary, &firmware, runtime);
+        launch.start_frozen = start_frozen;
+        let home = temporary.path().join(format!("home-{start_frozen}"));
+        let runtime_home = home.join("xemu-test");
+        crate::private_fs::ensure_private_dir_tree(&home, &runtime_home).unwrap();
+        let prepared = prepare_generation_in_home(&launch, runtime_home).unwrap();
+        let spec = emulator_spec(&launch, &prepared, 48123, 48124, "native-token");
+        let rtc = spec.args.iter().position(|argument| argument == "-rtc").unwrap();
+        assert_eq!(spec.args[rtc + 1], rtc_argument(start_frozen));
+        let eeprom_identity = identity_for_regular_file(&prepared.eeprom).unwrap();
+        let bridge = bridge_spec(&launch, &prepared, 48123, 48124, &eeprom_identity, "native-token");
+        let env = bridge.env.iter().cloned().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(env["EMUCAP_XEMU_EEPROM_SOURCE"], "inventory");
+        assert_eq!(
+            env["EMUCAP_XEMU_RTC_BASE"],
+            if start_frozen { "2024-01-01T00:00:00" } else { "host_time_at_launch" }
+        );
+    }
+}
+
+#[test]
+fn eeprom_source_reports_a_generated_eeprom_without_an_inventory_template() {
+    let temporary = TempDir::new().unwrap();
+    let with = temporary.path().join("with");
+    let without = temporary.path().join("without");
+    fs::create_dir(&with).unwrap();
+    fs::create_dir(&without).unwrap();
+    assert_eq!(eeprom_source(&firmware_fixture(&with, true)), "inventory");
+    assert_eq!(eeprom_source(&firmware_fixture(&without, false)), "generated");
+}
