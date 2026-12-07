@@ -1087,20 +1087,65 @@ static bool send_all(socket_t fd, const char* data, size_t size) {
 
 // A process started by restart_for_load: keep the pending load_state alive while the host replays
 // to its saved checkpoint. Complete only after explicit validation and a confirmed halt.
+bool Producer::fail_handoff(const std::string& kind, const std::string& message) {
+	std::unique_lock<std::mutex> lock(startup_mutex_);
+	if (handoff_failure_sent_) return true;
+	if (!handoff_serving_) {
+		if (handoff_fd_ < 0) return false;
+		// Not yet adopted by the transport: answer here and release the connection.
+		socket_t fd = (socket_t)handoff_fd_;
+		handoff_fd_ = -1;
+		restoring_ = false;
+		std::string reply = err(handoff_id_, kind.c_str(), message);
+		reply.push_back('\n');
+		handoff_failure_sent_ = send_all(fd, reply.data(), reply.size());
+		close_socket(fd);
+		log("restart handoff failed: %s", message);
+		return handoff_failure_sent_;
+	}
+	handoff_failure_kind_ = kind;
+	handoff_failure_message_ = message;
+	startup_cv_.notify_all();
+	// Liveness guard only: the serving loop answers within one progress period.
+	startup_cv_.wait_for(lock, std::chrono::seconds(10),
+		[this] { return handoff_failure_sent_ || !handoff_serving_; });
+	return handoff_failure_sent_;
+}
+
 void Producer::serve_handoff() {
-	socket_t fd = (socket_t)handoff_fd_;
-	handoff_fd_ = -1;
+	socket_t fd;
+	{
+		std::lock_guard<std::mutex> lock(startup_mutex_);
+		if (handoff_fd_ < 0) return;  // fail_handoff already answered and closed it
+		fd = (socket_t)handoff_fd_;
+		handoff_fd_ = -1;
+		handoff_serving_ = true;
+	}
 	conn_fd_ = (int)fd;
 	connected_ = true;
 	auto line = [](std::string text) { text.push_back('\n'); return text; };
 	bool alive = true;
 	while (alive && !quit_) {
 		bool startup_ready = !backend_.self_paced();
-		std::string startup_failure;
+		std::string startup_failure, failure_kind, failure_message;
 		{
 			std::lock_guard<std::mutex> lock(startup_mutex_);
 			startup_ready = startup_ready || startup_done_;
 			startup_failure = startup_error_;
+			failure_kind = handoff_failure_kind_;
+			failure_message = handoff_failure_message_;
+		}
+		if (!failure_kind.empty()) {
+			const std::string reply = line(err(handoff_id_, failure_kind.c_str(), failure_message));
+			const bool sent = send_all(fd, reply.data(), reply.size());
+			{
+				std::lock_guard<std::mutex> lock(startup_mutex_);
+				handoff_failure_sent_ = sent;
+			}
+			startup_cv_.notify_all();
+			log("restart handoff failed: %s", failure_message);
+			alive = false;
+			break;
 		}
 		if (!startup_failure.empty()) {
 			const std::string reply = line(err(handoff_id_, "emulator_error", startup_failure));
@@ -1109,7 +1154,12 @@ void Producer::serve_handoff() {
 			break;
 		}
 		if (startup_ready && restore_validated_.load() && frozen_.load() && halted_.load()) break;
-		std::this_thread::sleep_for(std::chrono::seconds(1));
+		{
+			// Progress period; an explicit handoff failure wakes it early.
+			std::unique_lock<std::mutex> lock(startup_mutex_);
+			startup_cv_.wait_for(lock, std::chrono::seconds(1), [this] { return !handoff_failure_kind_.empty(); });
+			if (!handoff_failure_kind_.empty()) continue;
+		}
 		Json w = Json::object();
 		w.set("status", Json("working"));
 		std::string working = line(ok(handoff_id_, w));
@@ -1135,6 +1185,11 @@ void Producer::serve_handoff() {
 	connected_ = false;
 	conn_fd_ = -1;
 	close_socket(fd);
+	{
+		std::lock_guard<std::mutex> lock(startup_mutex_);
+		handoff_serving_ = false;
+	}
+	startup_cv_.notify_all();
 }
 
 void Producer::transport_main() {

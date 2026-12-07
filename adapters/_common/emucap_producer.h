@@ -312,6 +312,12 @@ public:
 	bool handoff_pending() const { return restoring_.load() || handoff_fd_ >= 0; }
 	// The frame the handed-off load_state restores (0 without a handoff).
 	uint64_t handoff_frame() const { return handoff_frame_; }
+	// Restart replay failed (divergence, unreadable journal): answer the pending load_state on the
+	// handed-over Control connection with an explicit error code and message instead of leaving
+	// the caller with a dropped connection. Works before start() and while the transport serves
+	// the handoff. Returns true once the error reply was sent; false without a pending handoff or
+	// when the connection is gone. The caller still ends the process afterwards.
+	bool fail_handoff(const std::string& kind, const std::string& message);
 	// Read EMUCAP_PRODUCER_HANDOFF without starting the transport (hosts call this before boot to
 	// learn the frame to replay to). start() calls it too.
 	void read_handoff();
@@ -432,6 +438,11 @@ private:
 	uint64_t handoff_frame_before_ = 0;
 	std::string handoff_sha256_;
 	std::string handoff_path_;
+	// Guarded by startup_mutex_: an explicit handoff failure and whether serve_handoff owns the fd.
+	bool handoff_serving_ = false;
+	bool handoff_failure_sent_ = false;
+	std::string handoff_failure_kind_;
+	std::string handoff_failure_message_;
 };
 
 }  // namespace emucap_producer
