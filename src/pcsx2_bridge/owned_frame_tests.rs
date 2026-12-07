@@ -58,6 +58,16 @@ fn bridge(replies: Vec<(u8, Vec<u8>)>) -> Pcsx2Bridge<Pine> {
     b
 }
 #[test]
+fn owned_step_while_running_is_rejected_before_native_admission() {
+    // A running VM makes native BEGIN fault with Rejected; that fault retired the whole control
+    // channel. The basic status is a sufficient proof of "not halted", so reject before admission.
+    let mut b = bridge(vec![(MSG_STATUS, 0u32.to_le_bytes().to_vec())]);
+    let error = b.step(&json!({"count": 1, "unit": "frames"})).unwrap_err();
+    assert!(matches!(error, Pcsx2BridgeError::BadState(_)), "{error:?}");
+    assert!(b.pine.replies.is_empty(), "no native frame operation may be admitted");
+    assert!(!b.backend_terminal(), "a rejected step must not retire native control");
+}
+#[test]
 fn cancellation_preserves_partial_progress_and_waits_for_finish() {
     let token = RequestCancellation::default();
     let mut b = bridge(vec![

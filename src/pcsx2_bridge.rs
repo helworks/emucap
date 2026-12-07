@@ -739,10 +739,12 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
                 "frame step count must be in 1..={MAX_SYNC_ADVANCE_COUNT}, got {count}"
             )));
         }
+        // A running VM is a clean bad_state. Native BEGIN would fault (Rejected) and that fault
+        // retires owned control; the status read cannot prove a halt, but it does prove its absence.
+        self.require_frozen("step")?;
         if self.owned_control {
             return self.owned_frame_step(count);
         }
-        self.require_frozen("step")?;
         let mut request = vec![MSG_EMUCAP_FRAME_ADVANCE];
         request.extend_from_slice(&(count as u32).to_le_bytes());
         // The reconnect server emits working responses while the native operation owns execution.
