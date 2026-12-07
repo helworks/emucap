@@ -310,6 +310,7 @@ fn prepare_session(
     bios: &Path,
     pine_slot: u16,
     runtime: Option<RuntimeEnv<'_>>,
+    start_frozen: bool,
 ) -> io::Result<PreparedSession> {
     let home = super::emu_generation_dir("pcsx2", port, runtime)?;
     let data_root = home.join("data");
@@ -363,12 +364,20 @@ fn prepare_session(
                 "EMUCAP_PCSX2_BIOS filename must be valid UTF-8",
             )
         })?;
+    let paused_setting = if start_frozen { "StartPaused = true\n" } else { "" };
+    let benchmark_logging = std::env::var_os("EMUCAP_PS2_BENCHMARK_LOG")
+        .is_some_and(|value| value == "1");
+    let logging_settings = if benchmark_logging {
+        "\n[Logging]\nEnableSystemConsole = true\nEnableEEConsole = true\nEnableIOPConsole = true\nEnableTimestamps = false\n"
+    } else {
+        ""
+    };
     let ini = format!(
-        "[UI]\nSettingsVersion = 1\nSetupWizardIncomplete = false\nConfirmShutdown = false\nLanguage = en-US\n\n\
+        "[UI]\n{paused_setting}SettingsVersion = 1\nSetupWizardIncomplete = false\nConfirmShutdown = false\nLanguage = en-US\n\n\
          [Folders]\nBios = {}\n\n\
          [Filenames]\nBIOS = {}\n\n\
          [EmuCore]\nEnablePINE = true\nPINESlot = {}\nEnableDiscordPresence = false\n\n\
-         [SPU2/Output]\nOutputMuted = true\n",
+         [SPU2/Output]\nOutputMuted = true\n{logging_settings}",
         bios_directory.display(),
         bios_name,
         pine_slot
@@ -393,6 +402,8 @@ pub struct Launch<'a> {
     pub session_token: Option<&'a str>,
     pub runtime: Option<RuntimeEnv<'a>>,
     pub display: bool,
+    /// Use native UI.StartPaused before the emulator executes any guest instruction.
+    pub start_frozen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,6 +463,7 @@ fn bridge_spec(
         .arg(launch.port.to_string())
         .arg(pine_slot.to_string())
         .env("EMUCAP_CONTENT", launch.content)
+        .env("EMUCAP_PCSX2_START_FROZEN", if launch.start_frozen { "1" } else { "0" })
         .env("EMUCAP_NATIVE_DEBUG_TOKEN", native_token)
         .env(
             "EMUCAP_PCSX2_DATAROOT",
@@ -536,7 +548,7 @@ fn write_pidfile(log_path: &Path, name: &str, pid: u32) {
 
 pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
     let pine = resolve_pine_slot()?;
-    let prepared = prepare_session(launch.port, launch.bios, pine.slot, launch.runtime)?;
+    let prepared = prepare_session(launch.port, launch.bios, pine.slot, launch.runtime, launch.start_frozen)?;
     let native_token = super::new_native_debug_token();
     if let Some(path) = prepared.pine_socket.as_deref() {
         let _ = std::fs::remove_file(path);

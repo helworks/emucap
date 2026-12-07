@@ -118,14 +118,15 @@ pub(super) fn adapter_supports_start_frozen(adapter: &str) -> bool {
             | "mupen64plus"
             | "flycast"
             | "dolphin"
+            | "pcsx2"
     ) || super::producers::supports_start_frozen(adapter)
 }
 
 /// Adapters whose preferred launch starts frozen. Every controlled-start adapter does, except the
-/// long-established Mesen2 and Mednafen sessions, which keep their free-running default and
+/// long-established Mesen2, Mednafen and PCSX2 sessions, which keep their free-running default and
 /// advertise the frozen start through `start_frozen_contract`.
 pub(super) fn adapter_defaults_start_frozen(adapter: &str) -> bool {
-    adapter_supports_start_frozen(adapter) && !matches!(adapter, "mesen2" | "mednafen")
+    adapter_supports_start_frozen(adapter) && !matches!(adapter, "mesen2" | "mednafen" | "pcsx2")
 }
 
 pub(super) fn adapter_supports_sound(adapter: &str) -> bool {

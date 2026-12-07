@@ -185,6 +185,10 @@ pub struct Pcsx2Bridge<T> {
     io_deadline: Option<Instant>,
     last_native_id: u64,
     last_native_generation: u64,
+    /// Immutable, validated origin of this exact managed generation.
+    controlled_start_generation: Option<String>,
+    /// Current entry guarantee; any mutating request or running observation consumes it.
+    initial_entry_active: bool,
 }
 
 enum ContentSha1 {
@@ -257,6 +261,8 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             io_deadline: None,
             last_native_id: 0,
             last_native_generation: 0,
+            controlled_start_generation: None,
+            initial_entry_active: false,
         };
         bridge.host_api = bridge.read_u32_command(MSG_EMUCAP_VERSION, &[])?;
         if bridge.host_api != REQUIRED_HOST_API {
@@ -266,6 +272,93 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             )));
         }
         Ok(bridge)
+    }
+
+    /// Adopt the launcher's native StartPaused entry, never a later pause or frame-zero guess.
+    pub fn adopt_native_paused_start(&mut self) -> BridgeResult<()> {
+        if self.boundary_seq != 0 || self.controlled_start_generation.is_some() {
+            return Err(Pcsx2BridgeError::BadState("controlled entry adoption must precede guest control".into()));
+        }
+        let generation = self.launch_id.as_ref().filter(|value| {
+            value.starts_with("launch-") && value.len() <= 96
+                && value.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        }).ok_or_else(|| Pcsx2BridgeError::BadParams("controlled entry requires a managed launch generation".into()))?.clone();
+        let root = self.memory_card_dir.as_deref().and_then(Path::parent)
+            .ok_or_else(|| Pcsx2BridgeError::BadParams("controlled entry requires the managed native profile".into()))?;
+        if !root.is_absolute()
+            || !root.ends_with("emulators/pcsx2/data")
+            || root.ancestors().nth(3).and_then(Path::file_name).and_then(|value| value.to_str()) != Some(generation.as_str())
+        {
+            return Err(Pcsx2BridgeError::BadParams("controlled entry native profile generation mismatch".into()));
+        }
+        let ini = crate::path_safety::read_bounded_utf8_regular_file_no_follow(&root.join("inis/PCSX2.ini"), 64 * 1024)
+            .map_err(|error| Pcsx2BridgeError::BadParams(format!("controlled entry native INI readback: {error}")))?;
+        if !native_start_paused_ini(&ini) {
+            return Err(Pcsx2BridgeError::BadParams("controlled entry native UI.StartPaused was not uniquely enabled".into()));
+        }
+        self.wait_for_native_paused_start(&generation, Instant::now() + Duration::from_secs(10))?;
+        self.controlled_start_generation = Some(generation);
+        self.initial_entry_active = true;
+        Ok(())
+    }
+
+    /// PINE maps every non-running/non-paused VM state to raw2, including initialization.
+    /// This reads the same authenticated native connection; it never pauses or reconnects it.
+    fn wait_for_native_paused_start(&mut self, generation: &str, deadline: Instant) -> BridgeResult<()> {
+        let mut last_raw_state = None;
+        loop {
+            if self.launch_id.as_deref() != Some(generation) {
+                return Err(Pcsx2BridgeError::BadState(format!(
+                    "native StartPaused generation changed; last_raw_state={last_raw_state:?}"
+                )));
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| Pcsx2BridgeError::Emulator(format!(
+                    "native StartPaused timeout waiting for paused VM; last_raw_state={last_raw_state:?}"
+                )))?;
+            let reply = self.bounded_command(MSG_STATUS, &[], deadline, owned_frame::PINE_EXCHANGE.min(remaining))
+                .map_err(|error| Pcsx2BridgeError::Emulator(format!(
+                    "native StartPaused status failed; last_raw_state={last_raw_state:?}: {error}"
+                )))?;
+            let raw_state = read_u32_exact(&reply).map_err(|error| Pcsx2BridgeError::Protocol(format!(
+                "native StartPaused status malformed; last_raw_state={last_raw_state:?}: {error}"
+            )))?;
+            last_raw_state = Some(raw_state);
+            match raw_state {
+                1 => return Ok(()),
+                2 => std::thread::sleep(Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now()))),
+                0 => return Err(Pcsx2BridgeError::BadState(
+                    "native StartPaused observed Running before adoption; last_raw_state=Some(0)".into()
+                )),
+                _ => return Err(Pcsx2BridgeError::Protocol(format!(
+                    "native StartPaused unknown status; last_raw_state={last_raw_state:?}"
+                ))),
+            }
+        }
+    }
+
+    fn append_controlled_start(&self, value: &mut Value) {
+        if self.controlled_start_generation.is_some()
+            && self.controlled_start_generation == self.launch_id
+        {
+            value["host_features"] = json!(["controlled_start"]);
+            value["launch_start"] = json!({
+                "requested_frozen": true,
+                "controlled": true,
+                "boundary": "pre_first_instruction",
+                "generation": self.controlled_start_generation,
+                "entry_boundary_active": self.initial_entry_active,
+                "current_boundary": if self.initial_entry_active { Some("pre_first_instruction") } else { None },
+                "source": {
+                    "kind": "native-ini/config+bridge-validation",
+                    "controller": "managed-launch-generation",
+                    "native_rpc_feature": false,
+                    "setting": "UI.StartPaused",
+                    "native_paused_readback": true
+                }
+            });
+        }
     }
 
     pub fn backend_terminal(&self) -> bool {
@@ -288,6 +381,7 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
         let id = request.id;
         if !OBSERVATION_METHODS.contains(&request.method.as_str()) {
             self.boundary_seq += 1;
+            self.initial_entry_active = false;
         }
         let result = if self.backend_terminal() {
             Err(Pcsx2BridgeError::BadState(
@@ -442,6 +536,7 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             "memory_batch_capability": Self::memory_batch_capability(),
             "execution_speed_capability": Self::execution_speed_capability(),
         });
+        self.append_controlled_start(&mut value);
         let object = value.as_object_mut().expect("hello object");
         if let Some(name) = &self.name {
             object.insert("name".into(), json!(name));
@@ -457,11 +552,12 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
 
     fn status(&mut self) -> BridgeResult<Value> {
         let state = self.emulator_state()?;
+        if state != "frozen" { self.initial_entry_active = false; }
         let version = self.read_string_command(MSG_VERSION)?;
         let input_override = self.input_override_info()?;
         let media = self.memory_card_status()?;
         let pacing = self.native_pacing()?;
-        Ok(json!({
+        let mut value = json!({
             "connected": true,
             "system": "ps2",
             "adapter": "pcsx2-rust-pine",
@@ -491,7 +587,9 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
                 "input_pulse_max_frames": MAX_INPUT_FRAMES,
             },
             "capability_notes": capability_notes(),
-        }))
+        });
+        self.append_controlled_start(&mut value);
+        Ok(value)
     }
 
     fn emulator_state(&mut self) -> BridgeResult<&'static str> {
@@ -578,6 +676,13 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
         }
         let bytes = hex::decode(raw)
             .map_err(|_| Pcsx2BridgeError::BadParams("hex decode failed".into()))?;
+        if bytes.is_empty() {
+            // Not a no-op natively: the host's write command clears the EE execution caches for
+            // any accepted range, including a zero-length one, while acknowledging 0 bytes.
+            return Err(Pcsx2BridgeError::BadParams(
+                "hex must contain at least one byte".into(),
+            ));
+        }
         if bytes.len() > MAX_MEMORY_TRANSFER {
             return Err(Pcsx2BridgeError::BadParams(format!(
                 "write length {:#x} exceeds {MAX_MEMORY_TRANSFER:#x}; split the request",
@@ -676,13 +781,6 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
                 "EE state reply is {} bytes, expected {EXPECTED}",
                 payload.len()
             )));
-        if bytes.is_empty() {
-            // Not a no-op natively: the host's write command clears the EE execution caches for
-            // any accepted range, including a zero-length one, while acknowledging 0 bytes.
-            return Err(Pcsx2BridgeError::BadParams(
-                "hex must contain at least one byte".into(),
-            ));
-        }
         }
         let mut cursor = SliceCursor::new(&payload);
         let pc = cursor.u32()? as u64;
@@ -1026,3 +1124,28 @@ impl<'a> SliceCursor<'a> {
 #[cfg(test)]
 #[path = "pcsx2_bridge_tests.rs"]
 mod tests;
+
+/// The native parser is case-insensitive; duplicate sections/keys cannot strengthen proof.
+fn native_start_paused_ini(ini: &str) -> bool {
+    if ini.contains('\0') { return false; }
+    let mut in_ui = false;
+    let mut ui_sections = 0;
+    let mut settings = 0;
+    let mut enabled = false;
+    for line in ini.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') { continue; }
+        if line.starts_with('[') {
+            in_ui = line.eq_ignore_ascii_case("[UI]");
+            if in_ui { ui_sections += 1; }
+        } else if in_ui {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("StartPaused") {
+                    settings += 1;
+                    enabled = value.trim() == "true";
+                }
+            }
+        }
+    }
+    ui_sections == 1 && settings == 1 && enabled
+}

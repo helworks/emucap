@@ -13,6 +13,7 @@ fn launch_for<'a>(binary: &'a Path, bridge: &'a Path, bios: &'a Path, log: &'a P
         session_token: Some("token"),
         runtime: None,
         display: false,
+        start_frozen: false,
     }
 }
 
@@ -28,7 +29,7 @@ fn session_config_enables_pine_and_uses_bios_in_place() {
     std::fs::write(&bios, vec![0u8; 4 * 1024 * 1024]).unwrap();
     std::env::set_var("EMUCAP_EMU_HOME", &emulator_home);
 
-    let prepared = prepare_session(47870, &bios, 39001, None).unwrap();
+    let prepared = prepare_session(47870, &bios, 39001, None, false).unwrap();
     let ini = std::fs::read_to_string(prepared.data_root.join("inis/PCSX2.ini")).unwrap();
     assert!(ini.contains("SetupWizardIncomplete = false"));
     assert!(ini.contains("Language = en-US"));
@@ -83,7 +84,7 @@ fn managed_sessions_do_not_inherit_memory_cards_across_launch_ids() {
         launch_id: first.launch_id(),
         adapter_failure_path: &first_failure,
     };
-    let first_session = prepare_session(47870, &bios, 39001, Some(first_runtime)).unwrap();
+    let first_session = prepare_session(47870, &bios, 39001, Some(first_runtime), false).unwrap();
     std::fs::write(
         first_session.data_root.join("memcards/slot1.ps2"),
         b"first generation",
@@ -96,7 +97,7 @@ fn managed_sessions_do_not_inherit_memory_cards_across_launch_ids() {
         launch_id: second.launch_id(),
         adapter_failure_path: &second_failure,
     };
-    let second_session = prepare_session(47870, &bios, 39001, Some(second_runtime)).unwrap();
+    let second_session = prepare_session(47870, &bios, 39001, Some(second_runtime), false).unwrap();
 
     assert_ne!(first_session.data_root, second_session.data_root);
     assert!(!second_session.data_root.join("memcards/slot1.ps2").exists());
@@ -118,7 +119,7 @@ fn session_preparation_rejects_an_unsafe_reusable_home() {
     std::fs::write(&bios, b"bios").unwrap();
     std::env::set_var("EMUCAP_EMU_HOME", &emulator_home);
     assert_eq!(
-        prepare_session(47870, &bios, 39001, None)
+        prepare_session(47870, &bios, 39001, None, false)
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::PermissionDenied
@@ -255,4 +256,27 @@ fn pine_socket_paths_beyond_the_unix_limit_are_refused() {
     let long_dir = format!("/{}", "d".repeat(MAX_UNIX_SOCKET_PATH));
     let long = pine_socket_path(Path::new(&long_dir), 47801).unwrap();
     assert!(!unix_socket_path_fits(&long));
+}
+
+#[test]
+fn controlled_start_and_benchmark_logging_are_native_ini_opt_ins() {
+    let _lock = lock_env();
+    let _guard = EnvGuard::new(&["EMUCAP_EMU_HOME", "EMUCAP_PS2_BENCHMARK_LOG"]);
+    let temporary = tempfile::tempdir().unwrap();
+    std::env::set_var("EMUCAP_EMU_HOME", temporary.path().join("emulators"));
+    std::env::remove_var("EMUCAP_PS2_BENCHMARK_LOG");
+    let bios = temporary.path().join("bios.bin");
+    std::fs::write(&bios, b"bios").unwrap();
+    let normal = prepare_session(47870, &bios, 39001, None, false).unwrap();
+    let before = std::fs::read_to_string(normal.data_root.join("inis/PCSX2.ini")).unwrap();
+    assert!(!before.contains("StartPaused"));
+    assert!(!before.contains("[Logging]"));
+    std::env::set_var("EMUCAP_PS2_BENCHMARK_LOG", "1");
+    let controlled = prepare_session(47870, &bios, 39001, None, true).unwrap();
+    let ini = std::fs::read_to_string(controlled.data_root.join("inis/PCSX2.ini")).unwrap();
+    assert!(ini.starts_with("[UI]\nStartPaused = true\n"));
+    for setting in ["EnableSystemConsole = true", "EnableEEConsole = true", "EnableIOPConsole = true", "EnableTimestamps = false"] {
+        assert!(ini.contains(setting), "{setting}");
+    }
+    assert!(!ini.contains("ExtraMemory"));
 }

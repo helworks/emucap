@@ -1168,6 +1168,7 @@ pub(super) fn launch_pcsx2(
         session_token: token,
         runtime: Some(runtime),
         display,
+        start_frozen: a.start_frozen,
     };
     match pcsx2_launch::launch(&launch) {
         Ok(launched) => serde_json::json!({

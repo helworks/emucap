@@ -23,6 +23,9 @@ fn main() -> anyhow::Result<()> {
     pine.authenticate_mutual(&native_token)
         .context("authenticate compatible PCSX2 PINE fork")?;
     let mut bridge = Pcsx2Bridge::new(pine).context("verify PCSX2 host API")?;
+    if std::env::var_os("EMUCAP_PCSX2_START_FROZEN").is_some_and(|value| value == "1") {
+        bridge.adopt_native_paused_start().context("validate native managed StartPaused entry")?;
+    }
     let dependency =
         ProcessDependency::from_process_env().context("load emulator process dependency")?;
 

@@ -3773,7 +3773,7 @@ fn controlled_start_adapters_advertise_and_default_start_frozen() {
 
 #[test]
 fn established_controlled_start_adapters_keep_a_running_default() {
-    for (file, system, adapter) in [("game.sfc", "snes", "mesen2"), ("game.md", "md", "mednafen")] {
+    for (file, system, adapter) in [("game.sfc", "snes", "mesen2"), ("game.md", "md", "mednafen"), ("game.iso", "ps2", "pcsx2")] {
         let plan = start_frozen_plan(file, system, None);
         assert_eq!(plan["adapter"], adapter);
         assert_eq!(plan["start_frozen_contract"]["supported"], true, "{adapter}");

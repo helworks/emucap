@@ -1528,3 +1528,171 @@ fn batch_epochs_separate_same_clock_load_and_reset_dispatch() {
         previous = current;
     }
 }
+
+fn native_start_profile(temporary: &Path, bridge: &mut Pcsx2Bridge<FakePine>, ini: &str) {
+    let generation = "launch-native-start";
+    let root = temporary.join("sessions/47870/generations").join(generation).join("emulators/pcsx2/data");
+    std::fs::create_dir_all(root.join("inis")).unwrap();
+    std::fs::write(root.join("inis/PCSX2.ini"), ini).unwrap();
+    bridge.launch_id = Some(generation.into());
+    bridge.memory_card_dir = Some(root.join("memcards"));
+}
+
+#[test]
+fn native_paused_start_requires_profile_and_native_pause_not_environment_or_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut missing = bridge(vec![]);
+    assert!(missing.adopt_native_paused_start().is_err());
+    assert!(missing.hello().unwrap().get("host_features").is_none());
+    native_start_profile(temp.path(), &mut missing, "[UI]\nStartPaused=false\n");
+    assert!(missing.adopt_native_paused_start().is_err());
+    let mut running = bridge(vec![(vec![MSG_STATUS], Ok(0u32.to_le_bytes().to_vec()))]);
+    native_start_profile(temp.path(), &mut running, "[UI]\nStartPaused=true\n");
+    assert!(running.adopt_native_paused_start().is_err());
+    assert!(running.hello().unwrap().get("launch_start").is_none());
+}
+
+#[test]
+fn native_paused_start_origin_is_historical_and_current_entry_is_consumed_on_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut host = bridge(vec![
+        (vec![MSG_STATUS], Ok(1u32.to_le_bytes().to_vec())),
+        (vec![MSG_EMUCAP_RESUME], Ok(vec![])),
+    ]);
+    native_start_profile(temp.path(), &mut host, "[UI]\nStartPaused=true\n");
+    host.adopt_native_paused_start().unwrap();
+    let initial = host.hello().unwrap();
+    assert_eq!(initial["host_features"], json!(["controlled_start"]));
+    assert_eq!(initial["launch_start"]["boundary"], "pre_first_instruction");
+    assert_eq!(initial["launch_start"]["entry_boundary_active"], true);
+    assert_eq!(initial["launch_start"]["source"]["native_rpc_feature"], false);
+    assert!(host.handle_request(Request::new(100, "resume", json!({}))).ok);
+    let after = host.hello().unwrap();
+    assert_eq!(after["launch_start"]["controlled"], true);
+    assert_eq!(after["launch_start"]["entry_boundary_active"], false);
+    assert!(after["launch_start"]["current_boundary"].is_null());
+    assert!(host.adopt_native_paused_start().is_err());
+}
+
+#[test]
+fn native_paused_start_reset_and_load_cannot_claim_the_current_initial_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut host = bridge(vec![
+        (vec![MSG_STATUS], Ok(1u32.to_le_bytes().to_vec())),
+        (vec![MSG_EMUCAP_RESET], Ok(0xbfc00000u32.to_le_bytes().to_vec())),
+    ]);
+    native_start_profile(temp.path(), &mut host, "[UI]\nStartPaused=true\n");
+    host.adopt_native_paused_start().unwrap();
+    assert!(host.handle_request(Request::new(101, "reset", json!({}))).ok);
+    assert_eq!(host.hello().unwrap()["launch_start"]["entry_boundary_active"], false);
+    assert!(!host.handle_request(Request::new(102, "load_state", json!({}))).ok);
+    assert_eq!(host.hello().unwrap()["launch_start"]["entry_boundary_active"], false);
+    host.launch_id = Some("launch-other-generation".into());
+    assert!(host.hello().unwrap().get("launch_start").is_none());
+}
+
+#[test]
+fn native_paused_start_rejects_a_profile_from_a_different_generation() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut host = bridge(vec![]);
+    native_start_profile(temp.path(), &mut host, "[UI]\nStartPaused=true\n");
+    host.launch_id = Some("launch-other-generation".into());
+    assert!(host.adopt_native_paused_start().is_err());
+    assert!(host.hello().unwrap().get("host_features").is_none());
+}
+
+#[test]
+fn native_paused_start_survives_describe_and_native_host_pacing_before_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let nominal = nominal_pacing_payload();
+    let mut unlimited = nominal.clone();
+    unlimited[..4].copy_from_slice(&3u32.to_le_bytes());
+    unlimited[8..12].copy_from_slice(&0.0f32.to_bits().to_le_bytes());
+    unlimited[12..20].copy_from_slice(&2u64.to_le_bytes());
+    let mut input = Vec::new();
+    for value in [1u32, 0, 0, 0] { input.extend_from_slice(&value.to_le_bytes()); }
+    let mut host = bridge(vec![
+        (vec![MSG_STATUS], Ok(1u32.to_le_bytes().to_vec())),
+        (vec![0x95], Ok(nominal.clone())),
+        ([vec![0x96], 0u32.to_le_bytes().to_vec()].concat(), Ok(pacing_transaction_payload(nominal, unlimited.clone()))),
+        (vec![MSG_STATUS], Ok(1u32.to_le_bytes().to_vec())),
+        (vec![0x95], Ok(unlimited.clone())),
+        (vec![MSG_STATUS], Ok(1u32.to_le_bytes().to_vec())),
+        (vec![MSG_VERSION], Ok(pine_string("v2.6.3"))),
+        (vec![MSG_EMUCAP_INPUT_STATUS], Ok(input)),
+        (vec![MSG_EMUCAP_MEMORY_CARD_STATUS], Ok(pine_memory_card_status(0,
+            [(true, false, 0, 0, ""), (true, false, 0, 0, "")]))),
+        (vec![0x95], Ok(unlimited)),
+    ]);
+    native_start_profile(temp.path(), &mut host, "[UI]\nStartPaused=true\n");
+    host.adopt_native_paused_start().unwrap();
+    // debug.describe itself is a cached MCP operation, with no "debug" adapter request.
+    // Its already-validated capability snapshot is the bridge's hello/status data.
+    let described = host.handle_request(Request::new(110, "hello", json!({}))).result.unwrap();
+    assert_eq!(described["launch_start"]["entry_boundary_active"], true);
+    let changed = host.handle_request(Request::new(111, "execution_speed", json!({"mode":"unlimited"}))).result.unwrap();
+    assert_eq!(changed["execution_speed"]["mode"], "unlimited");
+    let queried = host.handle_request(Request::new(112, "execution_speed", json!({}))).result.unwrap();
+    assert_eq!(queried["mode"], "unlimited");
+    let status = host.handle_request(Request::new(113, "status", json!({}))).result.unwrap();
+    assert_eq!(status["state"], "frozen");
+    assert_eq!(status["execution_speed"]["mode"], "unlimited");
+    assert_eq!(status["launch_start"]["entry_boundary_active"], true);
+    assert_eq!(host.boundary_seq, 0);
+}
+
+#[test]
+fn native_paused_start_waits_for_native_non_running_to_paused_transition() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut host = bridge(vec![
+        (vec![MSG_STATUS], Ok(2u32.to_le_bytes().to_vec())),
+        (vec![MSG_STATUS], Ok(2u32.to_le_bytes().to_vec())),
+        (vec![MSG_STATUS], Ok(1u32.to_le_bytes().to_vec())),
+    ]);
+    native_start_profile(temp.path(), &mut host, "[UI]\nStartPaused=true\n");
+    host.adopt_native_paused_start().unwrap();
+    assert!(host.initial_entry_active);
+    assert_eq!(host.boundary_seq, 0);
+}
+
+#[test]
+fn native_paused_start_never_adopts_running_then_later_paused() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut host = bridge(vec![
+        (vec![MSG_STATUS], Ok(2u32.to_le_bytes().to_vec())),
+        (vec![MSG_STATUS], Ok(0u32.to_le_bytes().to_vec())),
+        (vec![MSG_STATUS], Ok(1u32.to_le_bytes().to_vec())),
+    ]);
+    native_start_profile(temp.path(), &mut host, "[UI]\nStartPaused=true\n");
+    let error = host.adopt_native_paused_start().unwrap_err().to_string();
+    assert!(error.contains("Some(0)"));
+    assert!(!host.initial_entry_active);
+    assert_eq!(host.pine.expected.len(), 1, "the later Paused response must remain unread");
+    assert_eq!(host.pine.expected.front().unwrap().0, vec![MSG_STATUS]);
+    host.pine.expected.clear(); // Explicitly account for the intentionally unread later response.
+}
+
+#[test]
+fn native_paused_start_unknown_or_transport_error_is_terminal_for_adoption() {
+    let temp = tempfile::tempdir().unwrap();
+    for response in [Ok(7u32.to_le_bytes().to_vec()), Err(Pcsx2BridgeError::Protocol("native transport failed".into()))] {
+        let mut host = bridge(vec![(vec![MSG_STATUS], response)]);
+        native_start_profile(temp.path(), &mut host, "[UI]\nStartPaused=true\n");
+        assert!(host.adopt_native_paused_start().is_err());
+        assert!(!host.initial_entry_active);
+        assert!(host.controlled_start_generation.is_none());
+    }
+}
+
+#[test]
+fn native_paused_start_timeout_retains_non_running_raw_state() {
+    let mut host = bridge((0..1000).map(|_| (vec![MSG_STATUS], Ok(2u32.to_le_bytes().to_vec()))).collect());
+    host.launch_id = Some("launch-timeout".into());
+    let error = host.wait_for_native_paused_start("launch-timeout", Instant::now() + Duration::from_millis(40))
+        .unwrap_err().to_string();
+    assert!(error.contains("timeout"), "{error}");
+    assert!(error.contains("Some(2)"), "{error}");
+    assert!(host.pine.expected.len() < 1000, "at least one native status was observed");
+    assert!(!host.initial_entry_active);
+    host.pine.expected.clear(); // Non-running replies after the local deadline are intentionally unread.
+}
