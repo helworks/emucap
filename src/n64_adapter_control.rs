@@ -348,7 +348,7 @@ impl Mupen64PlusHost {
             "frame_counter_continuous": false,
             "input_polls_before":poll_before,"input_polls_after":poll::POLL_COUNT.load(Ordering::Acquire),
             "vi_before":vi_before,"vi_after":VI_COUNT.load(Ordering::Acquire),
-            "pc": LAST_PC.load(Ordering::Acquire),
+            "pc": self.current_r4300_pc()?,
         }))
     }
 
