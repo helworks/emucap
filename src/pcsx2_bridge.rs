@@ -676,6 +676,13 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
                 "EE state reply is {} bytes, expected {EXPECTED}",
                 payload.len()
             )));
+        if bytes.is_empty() {
+            // Not a no-op natively: the host's write command clears the EE execution caches for
+            // any accepted range, including a zero-length one, while acknowledging 0 bytes.
+            return Err(Pcsx2BridgeError::BadParams(
+                "hex must contain at least one byte".into(),
+            ));
+        }
         }
         let mut cursor = SliceCursor::new(&payload);
         let pc = cursor.u32()? as u64;

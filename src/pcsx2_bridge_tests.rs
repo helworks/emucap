@@ -276,6 +276,38 @@ fn write_memory_is_one_terminal_bulk_command() {
 }
 
 #[test]
+fn empty_write_is_rejected_before_any_native_command() {
+    // The host's write command clears the EE execution caches for every accepted range, so a
+    // zero-length write is not a no-op and must not reach PINE. FakePine panics on any
+    // unscripted exchange, including at the end of RAM where a zero-length span is in range.
+    for address in [0x200, PCSX2_EE_RAM_SIZE] {
+        let mut bridge = bridge(vec![]);
+        let response = bridge.handle_request(Request::new(
+            4,
+            "write_memory",
+            json!({"memory_type":"ee", "address":address, "hex":""}),
+        ));
+        assert!(!response.ok, "{response:?}");
+        assert_eq!(response.error.unwrap().kind, "bad_params");
+        assert!(bridge.pine.expected.is_empty());
+    }
+
+    // The smallest real write at the last EE byte is still one native command.
+    let last = (PCSX2_EE_RAM_SIZE - 1) as u32;
+    let mut request = vec![MSG_EMUCAP_WRITE_BYTES];
+    request.extend_from_slice(&last.to_le_bytes());
+    request.extend_from_slice(&1u32.to_le_bytes());
+    request.push(0x7f);
+    let mut bridge = bridge(vec![(request, Ok(1u32.to_le_bytes().to_vec()))]);
+    let response = bridge.handle_request(Request::new(
+        5,
+        "write_memory",
+        json!({"memory_type":"ee", "address":last, "hex":"7f"}),
+    ));
+    assert_eq!(response.result.unwrap()["written"], 1);
+}
+
+#[test]
 fn frame_step_accepts_only_bounded_frame_units() {
     let mut request = vec![MSG_EMUCAP_FRAME_ADVANCE];
     request.extend_from_slice(&2u32.to_le_bytes());
