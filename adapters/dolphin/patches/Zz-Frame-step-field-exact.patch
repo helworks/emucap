@@ -1,0 +1,39 @@
+diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
+--- a/Source/Core/Core/Core.cpp
++++ b/Source/Core/Core/Core.cpp
+@@ -908,16 +908,17 @@
+     // the performance a little, but luckily, performance matters less when using frame stepping.
+     AsyncRequests::GetInstance()->WaitForEmptyQueue();
+ 
+-    // Only stop the frame stepping if a new frame was displayed
+-    // (as opposed to the previous frame being displayed for another frame).
+-    if (s_stop_frame_step.load())
++    // emucap: a frame step ends at the next emulated field boundary, the unit of the Movie frame
++    // counter that emucap reports as the guest frame, also when the guest presented no new image
++    // in that field (boot, loading, titles below 60 fps). Upstream waited for a non-duplicate
++    // present, so one requested frame could advance the reported counter by dozens of fields.
+     {
+       const auto mode = s_frame_step.exchange(FrameStepMode::Inactive);
+       if (mode != FrameStepMode::Inactive)
+       {
+         system.GetCPU().BreakForFrameStep(mode == FrameStepMode::KeepAudio);
+         NotifyStateChanged(Core::GetState(system));
+-        EmuCap::NotifyFrameStepComplete();
++        EmuCap::NotifyFrameStepComplete(s_stop_frame_step.load());
+       }
+     }
+   }
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -112,6 +112,10 @@
+ 
+   const MathUtil::Rectangle<int>& GetTargetRectangle() const { return m_target_rectangle; }
+ 
++  // emucap: feed the last presented XFB to the frame dumper again (frozen screenshot after a
++  // frame step whose final field presented no new image). No guest state is touched.
++  void DumpLastPresentedFrame() const { ProcessFrameDumping(m_last_xfb_ticks); }
++
+ private:
+   // Fetches the XFB texture from the texture cache.
+   // Returns true the contents have changed since last time

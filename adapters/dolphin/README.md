@@ -165,8 +165,11 @@ returns `pc`, all 32 general-purpose registers, `lr`, `ctr`, `xer`, `msr`, and `
 ### Execution
 
 `pause` synchronously reaches a frozen CPU boundary. Instruction stepping starts from that frozen
-state and returns frozen. Frame stepping waits for Dolphin to present a non-duplicate frame, drains
-the GPU queue at the next emulated field boundary, and returns only after the CPU is frozen again.
+state and returns frozen. Frame stepping advances exactly one emulated field per counted frame (the unit of
+`status.frame`), drains the GPU queue at that field boundary, and returns only after the CPU is
+frozen again. A field in which the guest presents no new image (boot, loading, titles below
+60 fps) still counts as one frame; upstream Dolphin instead waited for a non-duplicate present
+(patch `Zz-Frame-step-field-exact.patch`).
 An emucap breakpoint hit interrupts the operation and leaves the core frozen. Both units accept at
 most 5,000 steps per request, with a 250-second operation budget. Long advances emit `working`
 responses with the original request ID. A debugger stop, deadline or lost connection stops further

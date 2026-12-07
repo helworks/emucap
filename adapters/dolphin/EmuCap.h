@@ -52,8 +52,9 @@ void NotifyBreakpointHit(Core::System& system, u32 address, u64 breakpoint_id);
 void NotifyMemoryBreakpointHit(Core::System& system, u64 value, u32 address, bool write,
                                size_t size, u32 pc, u64 breakpoint_id);
 
-// Called after Dolphin has presented a non-duplicate frame and returned the CPU to stepping mode.
-void NotifyFrameStepComplete();
+// Called when a frame step ends at an emulated field boundary and the CPU is back in stepping
+// mode. new_image tells whether that final field presented a non-duplicate image.
+void NotifyFrameStepComplete(bool new_image = true);
 
 // Called by the adapter-owned reset-button release event on the CPU thread. The token prevents a
 // user, movie, or other native reset tap from completing an emucap request.

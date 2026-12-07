@@ -81,6 +81,7 @@ using SOCKET = int;
 #include "InputCommon/GCPadStatus.h"
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FrameDumper.h"
+#include "VideoCommon/Present.h"
 #include "VideoCommon/VideoBackendBase.h"
 
 namespace EmuCap
@@ -199,6 +200,7 @@ std::string s_step_capture_path;
 u64 s_step_capture_frame = 0;
 u64 s_step_capture_seq = 0;
 bool s_step_capture_valid = false;
+bool s_step_capture_new_image = true;
 void ArmStepCapture();
 void InvalidateStepCapture();
 picojson::object FrozenStepScreenshot(Core::System& system);
@@ -219,6 +221,7 @@ constexpr auto STEP_WAIT_SLICE = std::chrono::seconds(1);
 std::mutex s_frame_step_mutex;
 std::condition_variable s_frame_step_cv;
 u64 s_frame_step_completions = 0;
+bool s_frame_step_last_new_image = true;
 u64 s_breakpoint_interruptions = 0;
 
 std::mutex s_reset_mutex;
@@ -1669,6 +1672,8 @@ picojson::object StepFrames(Core::System& system, const picojson::object& p)
       s_step_capture_frame = CurrentFrame(system);
       s_step_capture_seq = s_boundary_seq.load();
       s_step_capture_valid = true;
+      std::lock_guard<std::mutex> step_lock(s_frame_step_mutex);
+      s_step_capture_new_image = s_frame_step_last_new_image;
     }
   }
   if (!cancel_frame_step())
@@ -2170,17 +2175,36 @@ void ArmStepCapture()
 picojson::object FrozenStepScreenshot(Core::System& system)
 {
   std::string path;
+  bool new_image = true;
   {
     std::lock_guard<std::mutex> lk(s_step_capture_mutex);
     if (s_step_capture_valid && s_step_capture_frame == CurrentFrame(system) &&
         s_step_capture_seq == s_boundary_seq.load())
+    {
       path = s_step_capture_path;
+      new_image = s_step_capture_new_image;
+    }
   }
   if (path.empty())
     return Fail("bad_state",
                 "screenshot requires a running core, or a frozen stop reached by a completed step");
   std::vector<uint8_t> bytes;
-  if (!ReadCompletePng(path, bytes))
+  if (!new_image && !ReadCompletePng(path, bytes))
+  {
+    // The step's final field presented no new image, so the armed capture has nothing to write.
+    // The picture on screen is the last presented XFB: dump that one (no guest time passes).
+    Core::QueueHostJob([](Core::System& owner) {
+      Core::RunOnCPUThread(owner, [] {
+        AsyncRequests::GetInstance()->PushEvent([] {
+          if (g_presenter)
+            g_presenter->DumpLastPresentedFrame();
+          if (g_frame_dumper)
+            g_frame_dumper->FlushFrameDump();
+        });
+      });
+    });
+  }
+  else if (!ReadCompletePng(path, bytes))
   {
     // Dolphin reads a dumped frame back at the next frame's end. The core is parked after the
     // step's final frame, so flush that readback on the video thread now.
@@ -2203,7 +2227,12 @@ picojson::object FrozenStepScreenshot(Core::System& system)
   static constexpr uint8_t png_signature[] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
   if (!std::equal(std::begin(png_signature), std::end(png_signature), bytes.begin()))
     return Fail("io_error", "step capture was not a PNG");
-  return PngResult(bytes, "frame_boundary", "frozen");
+  auto result = PngResult(bytes, new_image ? "frame_boundary" : "last_presented", "frozen");
+  result["new_image"] = picojson::value(new_image);
+  if (!new_image)
+    result["note"] = picojson::value(std::string(
+        "the step's final field presented no new image; this is the last presented image"));
+  return result;
 }
 
 picojson::object GetRomInfo(Core::System&, const picojson::object&)
@@ -2846,10 +2875,11 @@ void NotifyMemoryBreakpointHit(Core::System& system, u64 value, u32 address, boo
   SignalBreakpointInterruption();
 }
 
-void NotifyFrameStepComplete()
+void NotifyFrameStepComplete(bool new_image)
 {
   {
     std::lock_guard<std::mutex> lock(s_frame_step_mutex);
+    s_frame_step_last_new_image = new_image;
     ++s_frame_step_completions;
   }
   s_frame_step_cv.notify_all();
