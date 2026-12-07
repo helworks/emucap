@@ -61,7 +61,13 @@ completion notification, freezes at the first following callback, and reports bo
 before the request and that post-completion boundary. Those values may differ by more than one;
 ordinary `step(frames, 1)` still requires exactly one callback. Save/load use the native state
 boundary to request a debugger pause and wait for both the completion result and the observed
-paused state within the operation deadline. A plain frame-operation failure is recovered to a
+paused state within the operation deadline. Mupen64Plus writes a savestate only at that boundary
+(its next interrupt check), not at an arbitrary instruction: `save_state` from a frozen stop
+first runs the guest forward to the boundary, then saves there and stays frozen. The reply says
+so: `stop_point` and `saved_point` give the PC, frame, VI, input-poll and COP0 Count values of the
+stop and of the saved state, `pc_before`/`pc` and `frame_before`/`frame` repeat them, and
+`advanced` is true when the guest moved. The saved point is exactly the state `load_state`
+restores. A plain frame-operation failure is recovered to a
 debugger instruction boundary before the error response. If a scheduled screenshot or state operation, or
 transient input cleanup, cannot be closed, the dedicated launch generation is stopped rather than
 carrying an unowned effect into a later request. A save is first written to a unique sibling and

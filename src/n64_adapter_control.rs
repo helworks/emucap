@@ -240,6 +240,10 @@ impl Mupen64PlusHost {
         let frame_before = self.public_frame();
         let poll_before = poll::POLL_COUNT.load(Ordering::Acquire);
         let vi_before = VI_COUNT.load(Ordering::Acquire);
+        // Mupen64Plus writes a savestate only at its next state boundary (an interrupt check), so
+        // the guest runs from this frozen stop to that boundary before the state is captured.
+        let pc_before = self.current_r4300_pc()?;
+        let count_before = self.current_r4300_count()?;
         let result = (|| {
             STATE_SAVE_RESULT.store(-1, Ordering::Release);
             let path_c = path_cstring(&partial)?;
@@ -268,15 +272,32 @@ impl Mupen64PlusHost {
             crate::launch::copy_file_replace(&partial, &path)?;
             fs::remove_file(&partial)?;
             let (bytes, sha256) = sha256_regular_file(&path)?;
+            let pc_saved = self.current_r4300_pc()?;
+            let count_saved = self.current_r4300_count()?;
+            let polls_saved = poll::POLL_COUNT.load(Ordering::Acquire);
+            let vi_saved = VI_COUNT.load(Ordering::Acquire);
+            let advanced = pc_saved != pc_before
+                || count_saved != count_before
+                || stepped["frame"] != json!(frame_before)
+                || polls_saved != poll_before
+                || vi_saved != vi_before;
             Ok(json!({
                 "status": "completed",
                 "path": path.display().to_string(),
                 "format": "mupen64plus-native",
                 "bytes": bytes,
                 "sha256": sha256,
-                "input_polls_before":poll_before,"input_polls_after":poll::POLL_COUNT.load(Ordering::Acquire),
-                "vi_before":vi_before,"vi_after":VI_COUNT.load(Ordering::Acquire),
+                "save_boundary": "core_state_boundary",
+                "advanced": advanced,
+                "stop_point": {"pc": pc_before, "frame": frame_before, "vi_count": vi_before,
+                               "input_polls": poll_before, "cp0_count": count_before},
+                "saved_point": {"pc": pc_saved, "frame": stepped["frame"], "vi_count": vi_saved,
+                                "input_polls": polls_saved, "cp0_count": count_saved},
+                "input_polls_before":poll_before,"input_polls_after":polls_saved,
+                "vi_before":vi_before,"vi_after":vi_saved,
                 "state": "frozen",
+                "pc_before": pc_before,
+                "pc": pc_saved,
                 "frame_before": frame_before,
                 "frame": stepped["frame"],
             }))

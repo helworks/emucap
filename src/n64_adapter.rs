@@ -74,6 +74,8 @@ const M64P_CPU_PC: c_int = 1;
 const M64P_CPU_REG_REG: c_int = 2;
 const M64P_CPU_REG_HI: c_int = 3;
 const M64P_CPU_REG_LO: c_int = 4;
+const M64P_CPU_REG_COP0: c_int = 5;
+const CP0_COUNT_REG: usize = 9;
 const M64PLUGIN_RSP: c_int = 1;
 const M64PLUGIN_GFX: c_int = 2;
 const M64PLUGIN_INPUT: c_int = 4;
@@ -620,6 +622,18 @@ impl Mupen64PlusHost {
             "vi_count": VI_COUNT.load(Ordering::Acquire),
             "pc": pc
         }))
+    }
+
+    /// R4300 COP0 Count register. The core updates it lazily (at interrupt checks and Count
+    /// reads), so a value read at a debugger stop can lag the instructions executed since.
+    fn current_r4300_count(&self) -> N64Result<u32> {
+        let cop0 = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_REG_COP0) } as *const u32;
+        if cop0.is_null() {
+            return Err(N64Error::BadState(
+                "Mupen64Plus returned a null R4300 COP0 pointer".into(),
+            ));
+        }
+        Ok(unsafe { *cop0.add(CP0_COUNT_REG) })
     }
 
     fn current_r4300_pc(&self) -> N64Result<u32> {
