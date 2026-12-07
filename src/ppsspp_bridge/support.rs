@@ -100,7 +100,13 @@ pub(super) fn step_count(params: &Value) -> BridgeResult<u64> {
             None => optional_num(params, "frames")?.unwrap_or(1),
         },
     };
-    Ok(count.max(1))
+    // An explicit zero is rejected, not clamped: clamping advanced the guest by one unit.
+    if count == 0 {
+        return Err(BridgeError::BadParams(
+            "step count must be at least 1".into(),
+        ));
+    }
+    Ok(count)
 }
 
 /// Resolve a `read_memory`/`write_memory` request's absolute PSP address from `memory_type`

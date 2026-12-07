@@ -270,6 +270,24 @@ fn step_frame_request_uses_exact_vblank_command_and_reports_frozen_terminal() {
 }
 
 #[test]
+fn step_with_zero_count_is_rejected_before_any_native_call() {
+    // An explicit zero was clamped to one: the guest advanced a frame and the caller saw only a
+    // protocol error. Zero must be bad_params with no WebSocket traffic at all.
+    for params in [
+        json!({"frames": 0}),
+        json!({"unit": "frames", "frames": 0}),
+        json!({"unit": "frames", "count": 0}),
+        json!({"unit": "instructions", "count": 0}),
+    ] {
+        let mut bridge = PpssppBridge::new(FakeWs::with(&[]));
+        let response = bridge.handle_request(Request::new(1, "step", params.clone()));
+        assert!(!response.ok, "{params}: {response:?}");
+        assert_eq!(response.error.unwrap().kind, "bad_params", "{params}");
+        assert!(bridge.ws.calls.is_empty(), "{params}: {:?}", bridge.ws.calls);
+    }
+}
+
+#[test]
 fn step_frame_rejects_unexplained_or_inconsistent_native_progress() {
     for fault in ["missing_reason", "too_many", "false_completed"] {
         let mut terminal = json!({
