@@ -1846,6 +1846,11 @@ std::string Producer::run_job(const std::shared_ptr<Job>& job) {
 		r.set("status", Json("completed"));
 		r.set("reset", Json("completed"));
 		r.set("state", Json(state));
+		// The guest restarts; this producer's frame counter is the host session's count and is
+		// not rewound by reset. Say so instead of leaving a continuing number unexplained.
+		r.set("frame", Json((unsigned long long)frame_.load()));
+		r.set("frame_counter", Json("host_session"));
+		r.set("frame_counter_rewound", Json(false));
 		return ok(id, r);
 	}
 	if (method == "list_breakpoints") {
