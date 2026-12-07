@@ -3430,3 +3430,87 @@ fn batch_epochs_separate_same_clock_load_dispatch() {
     }
     assert!(host.ws.replies.is_empty());
 }
+
+// --- a stop pending its memory park: cpu.status {stepping:false, stop_pending:true} ---
+
+fn fake_call_events(bridge: &PpssppBridge<FakeWs>) -> Vec<&str> {
+    bridge
+        .ws
+        .calls
+        .iter()
+        .map(|(event, _)| event.as_str())
+        .collect()
+}
+
+#[test]
+fn find_pattern_leaves_a_pending_stop_halted_and_resumes_only_a_running_guest() {
+    let b64 =
+        base64::engine::general_purpose::STANDARD.encode([0xaa_u8, 0xbb, 0x00, 0xaa, 0xbb, 0x00]);
+    let request = || {
+        Request::new(
+            2,
+            "find_pattern",
+            json!({"memory_type":"main", "start":0x20, "length":6, "hex":"aabb"}),
+        )
+    };
+
+    // The fork reports `stepping` only at the published park. A breakpoint stop that has not
+    // unwound yet therefore reads stepping:false; the scan must wait for that park and must not
+    // run the guest past a stop it did not create. FakeWs rejects any unscripted cpu.resume.
+    let mut pending = PpssppBridge::new(FakeWs::with(&[
+        (
+            "cpu.status",
+            json!({"event":"cpu.status","memory_park_version":1,"stepping":false,"stop_pending":true}),
+        ),
+        ("cpu.stepping", json!({"event":"cpu.stepping"})),
+        ("memory.read", json!({"event":"memory.read", "base64":b64})),
+    ]));
+    let response = pending.handle_request(request());
+    assert!(response.ok, "{response:?}");
+    assert_eq!(response.result.unwrap()["matches"], json!([0x20, 0x23]));
+    assert_eq!(
+        fake_call_events(&pending),
+        ["cpu.status", "cpu.stepping", "memory.read"]
+    );
+    assert!(pending.ws.replies.is_empty());
+
+    // Control: a guest that really was running is frozen for the scan and then restored.
+    let mut running = PpssppBridge::new(FakeWs::with(&[
+        (
+            "cpu.status",
+            json!({"event":"cpu.status","memory_park_version":1,"stepping":false,"stop_pending":false}),
+        ),
+        ("cpu.stepping", json!({"event":"cpu.stepping"})),
+        ("memory.read", json!({"event":"memory.read", "base64":b64})),
+        ("cpu.resume", json!({"event":"cpu.resume"})),
+    ]));
+    let response = running.handle_request(request());
+    assert!(response.ok, "{response:?}");
+    assert_eq!(
+        fake_call_events(&running),
+        ["cpu.status", "cpu.stepping", "memory.read", "cpu.resume"]
+    );
+    assert!(running.ws.replies.is_empty());
+}
+
+#[test]
+fn resume_does_not_claim_running_while_a_native_stop_is_pending() {
+    let mut pending = PpssppBridge::new(FakeWs::with(&[(
+        "cpu.status",
+        json!({"event":"cpu.status","memory_park_version":1,"stepping":false,"stop_pending":true}),
+    )]));
+    let response = pending.handle_request(Request::new(1, "resume", json!({})));
+    assert!(!response.ok, "{response:?}");
+    assert_eq!(response.error.unwrap().kind, "bad_state");
+    assert_eq!(fake_call_events(&pending), ["cpu.status"]);
+
+    // A malformed park proof is not read as "running" either.
+    let mut malformed = PpssppBridge::new(FakeWs::with(&[(
+        "cpu.status",
+        json!({"event":"cpu.status","memory_park_version":1,"stepping":false,"stop_pending":"yes"}),
+    )]));
+    let response = malformed.handle_request(Request::new(2, "resume", json!({})));
+    assert!(!response.ok, "{response:?}");
+    assert_eq!(response.error.unwrap().kind, "emulator_error");
+    assert_eq!(fake_call_events(&malformed), ["cpu.status"]);
+}

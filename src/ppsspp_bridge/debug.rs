@@ -2,6 +2,17 @@ use super::*;
 
 const MAX_BREAKPOINTS: usize = 128;
 
+/// Native CPU halt state read from one `cpu.status` reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CpuHalt {
+    /// Neither parked nor stopping.
+    Running,
+    /// `CORE_STEPPING_CPU` was reached, but the CPU unwind and RAM-writer park are not published.
+    StopPending,
+    /// The published memory park: the acknowledged frozen boundary.
+    Parked,
+}
+
 impl<T: WsTransport> PpssppBridge<T> {
     /// `cpu.getAllRegs` → the `id:0` ("GPR") category flattened into `cpu.<name>: value` (MIPS GPRs
     /// plus the fork-appended synthetic `pc`/`hi`/`lo`, per `CPUCoreSubscriber.cpp`). FPU/VFPU
@@ -179,6 +190,25 @@ impl<T: WsTransport> PpssppBridge<T> {
             .ok_or_else(|| {
                 BridgeError::Emulator("invalid cpu.status: stepping must be a boolean".into())
             })
+    }
+
+    /// `cpu.status` as three states. The fork reports `stepping` only at the published memory park
+    /// and reports a reached-but-unparked `CORE_STEPPING_CPU` separately as `stop_pending`
+    /// (`CPUCoreSubscriber.cpp`, patch 0026). That halted guest is not running: a caller that
+    /// restores "the prior run state" must not resume it, and `resume` must not claim it runs.
+    /// A reply without the field keeps the two-state reading.
+    pub(super) fn cpu_halt(&mut self) -> BridgeResult<CpuHalt> {
+        let status = self.ws.call("cpu.status", json!({}))?;
+        if Self::cpu_stepping_from_reply(&status)? {
+            return Ok(CpuHalt::Parked);
+        }
+        match status.get("stop_pending") {
+            None | Some(Value::Bool(false)) => Ok(CpuHalt::Running),
+            Some(Value::Bool(true)) => Ok(CpuHalt::StopPending),
+            Some(_) => Err(BridgeError::Emulator(
+                "invalid cpu.status: stop_pending must be a boolean".into(),
+            )),
+        }
     }
 
     fn cpu_is_stepping_with_timeout(&mut self, timeout: Duration) -> BridgeResult<bool> {
@@ -465,10 +495,22 @@ impl<T: WsTransport> PpssppBridge<T> {
     }
 
     /// `cpu.resume` — no-op (idempotent) if the CPU is already running, mirroring `pause` (PPSSPP's
-    /// `WebSocketCPUResume` fails with "CPU not stepping" when called on a running CPU).
+    /// `WebSocketCPUResume` fails with "CPU not stepping" when called on a running CPU). A stop
+    /// that has not published its memory park is neither: the guest is halted and the fork refuses
+    /// `cpu.resume` until the park ("CPU not parked"), so reporting `running` would be false.
     pub(super) fn resume(&mut self, _params: &Value) -> BridgeResult<Value> {
-        if self.cpu_is_stepping()? {
-            self.ws.call("cpu.resume", json!({}))?;
+        match self.cpu_halt()? {
+            CpuHalt::Running => {}
+            CpuHalt::Parked => {
+                self.ws.call("cpu.resume", json!({}))?;
+            }
+            CpuHalt::StopPending => {
+                return Err(BridgeError::BadState(
+                    "a native stop is pending its memory park: the guest is halted, not running; \
+                     read status or poll_events for the stop, then retry resume"
+                        .into(),
+                ));
+            }
         }
         Ok(json!({ "state": "running" }))
     }

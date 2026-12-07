@@ -40,8 +40,13 @@ impl<T: WsTransport> PpssppBridge<T> {
                 BridgeError::BadParams("find_pattern align does not fit this host".into())
             })?;
 
-        let was_running = !self.cpu_is_stepping()?;
-        if was_running {
+        // Only a guest that was actually running is resumed afterwards. A stop still pending its
+        // memory park (for example a breakpoint hit that has not unwound yet) reads
+        // `stepping:false`; it is waited into its park through the same owned stop and then left
+        // halted, so the scan cannot run the guest past a stop it did not create.
+        let halt = self.cpu_halt()?;
+        let was_running = halt == super::debug::CpuHalt::Running;
+        if halt != super::debug::CpuHalt::Parked {
             self.ws.call("cpu.stepping", json!({}))?;
         }
         let scan = (|| {
