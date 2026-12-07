@@ -78,6 +78,71 @@ fn absolute_state_path(name: &str) -> String {
     std::env::temp_dir().join(name).to_str().unwrap().to_owned()
 }
 
+/// A minimal stored zip carrying the entries the bridge preflight requires; the native load itself is
+/// faked by the PINE transport in these tests.
+fn pcsx2_state_fixture(name: &str) -> String {
+    use std::io::Write as _;
+    let path = absolute_state_path(name);
+    let file = std::fs::File::create(&path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+    zip.start_file("PCSX2 Savestate Version.id", options).unwrap();
+    zip.write_all(&0x9a51_0000u32.to_le_bytes()).unwrap();
+    zip.start_file("PCSX2 Internal Structures.dat", options).unwrap();
+    zip.write_all(&[0u8; 16]).unwrap();
+    zip.finish().unwrap();
+    // Real PCSX2 states store every component except the version entry with zstd (zip method 93).
+    // Mark the internal-structures entry that way so the preflight must not try to decompress it.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let name = b"PCSX2 Internal Structures.dat";
+    for (signature, name_at, method_at) in [(b"PK\x03\x04", 30usize, 8usize), (b"PK\x01\x02", 46, 10)] {
+        let mut i = 0;
+        while let Some(found) = bytes[i..].windows(4).position(|w| w == signature) {
+            let at = i + found;
+            if bytes.get(at + name_at..at + name_at + name.len()) == Some(&name[..]) {
+                bytes[at + method_at..at + method_at + 2].copy_from_slice(&93u16.to_le_bytes());
+            }
+            i = at + 4;
+        }
+    }
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn load_state_preflight_accepts_zstd_components_without_decompressing() {
+    let path = pcsx2_state_fixture("ps2-preflight-zstd.p2s");
+    assert!(preflight_state_file(std::path::Path::new(&path)).is_ok());
+}
+
+#[test]
+fn load_state_refuses_missing_non_zip_and_incomplete_files_before_native_load() {
+    // PCSX2 resets the VM on every failed LoadState, even when nothing was restored yet. The bridge
+    // must refuse what PCSX2 would refuse without sending any PINE command.
+    let missing = absolute_state_path("ps2-preflight-missing.p2s");
+    let _ = std::fs::remove_file(&missing);
+    let garbage = absolute_state_path("ps2-preflight-garbage.p2s");
+    std::fs::write(&garbage, b"not a savestate\n".repeat(64)).unwrap();
+    let incomplete = absolute_state_path("ps2-preflight-incomplete.p2s");
+    {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&incomplete).unwrap());
+        zip.start_file("eeMemory.bin", zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)).unwrap();
+        zip.write_all(&[0u8; 4]).unwrap();
+        zip.finish().unwrap();
+    }
+    let directory = std::env::temp_dir().to_str().unwrap().to_owned();
+    for path in [missing, garbage, incomplete, directory] {
+        let mut bridge = bridge(vec![]);
+        let response = bridge.handle_request(Request::new(1, "load_state", json!({"path": path})));
+        assert!(!response.ok, "{path}");
+        assert_eq!(response.error.unwrap().kind, "bad_params", "{path}");
+        assert!(!bridge.backend_terminal());
+    }
+}
+
 fn pine_string(value: &str) -> Vec<u8> {
     let mut reply = Vec::new();
     reply.extend_from_slice(&((value.len() + 1) as u32).to_le_bytes());
@@ -412,7 +477,7 @@ fn savestate_paths_must_be_absolute_and_are_length_prefixed() {
 
 #[test]
 fn probe_restores_advances_and_reads_in_one_frozen_request() {
-    let path = absolute_state_path("ps2-probe.p2s");
+    let path = pcsx2_state_fixture("ps2-probe.p2s");
     let mut load = vec![MSG_EMUCAP_LOAD_STATE];
     load.extend_from_slice(&(path.len() as u32).to_le_bytes());
     load.extend_from_slice(path.as_bytes());
@@ -1233,7 +1298,7 @@ fn frame_step_accepts_shared_limit_and_preserves_partial_outcomes() {
 
 #[test]
 fn interrupted_probe_does_not_read_memory_or_claim_completion() {
-    let path = absolute_state_path("base.p2s");
+    let path = pcsx2_state_fixture("base.p2s");
     let mut load = vec![MSG_EMUCAP_LOAD_STATE];
     load.extend_from_slice(&(path.len() as u32).to_le_bytes());
     load.extend_from_slice(path.as_bytes());
@@ -1482,7 +1547,7 @@ fn batch_epochs_separate_same_clock_load_and_reset_dispatch() {
         vec![0xaa],
     ]
     .concat();
-    let path = absolute_state_path("epoch.p2s");
+    let path = pcsx2_state_fixture("epoch.p2s");
     let mut load = vec![MSG_EMUCAP_LOAD_STATE];
     load.extend_from_slice(&(path.len() as u32).to_le_bytes());
     load.extend_from_slice(path.as_bytes());

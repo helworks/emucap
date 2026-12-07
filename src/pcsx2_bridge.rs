@@ -860,6 +860,9 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
     }
 
     fn load_state(&mut self, params: &Value) -> BridgeResult<Value> {
+        let raw = required_str(params, "path")?;
+        validate_state_path(raw)?;
+        preflight_state_file(Path::new(raw))?;
         self.path_state_command(MSG_EMUCAP_LOAD_STATE, params)?;
         Ok(
             json!({ "loaded": required_str(params, "path")?, "state": "frozen", "status": "completed" }),
@@ -887,6 +890,7 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
         }
         routed_ee_address(params, length)?;
         validate_state_path(state)?;
+        preflight_state_file(Path::new(state))?;
 
         // Probe owns its entry transition: callers may invoke it while the guest is running, while
         // the load/step/read portion still executes at one frozen boundary in this bridge request.
@@ -955,6 +959,37 @@ fn validate_state_path(raw: &str) -> BridgeResult<()> {
         return Err(Pcsx2BridgeError::BadParams(
             "savestate path length must be in 1..=4096 bytes".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuse a file that PCSX2's own pre-restore checks would reject. Upstream `VMManager::LoadState`
+/// calls `Reset()` after ANY failed load, including a missing file, a non-zip file or a zip without
+/// the version/internal-structure entries, although nothing was restored yet; sending such a file
+/// would turn a rejected request into a guest reset. A structurally valid but corrupt state can still
+/// fail later inside PCSX2 (and reset it); that native behaviour is not changed here.
+fn preflight_state_file(path: &Path) -> BridgeResult<()> {
+    const REQUIRED: [&str; 2] = ["PCSX2 Savestate Version.id", "PCSX2 Internal Structures.dat"];
+    let reject = |why: String| Pcsx2BridgeError::BadParams(format!(
+        "not a loadable PCSX2 savestate ({why}); refused before the native load, which would reset the guest"
+    ));
+    let metadata = std::fs::metadata(path).map_err(|error| reject(format!("cannot stat file: {error}")))?;
+    if !metadata.is_file() {
+        return Err(reject("not a regular file".into()));
+    }
+    let file = std::fs::File::open(path).map_err(|error| reject(format!("cannot open file: {error}")))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| reject(format!("not a zip archive: {error}")))?;
+    // Locate entries without decompressing: PCSX2 stores its components with zstd (zip method 93).
+    for name in REQUIRED {
+        let index = archive
+            .index_for_name(name)
+            .ok_or_else(|| reject(format!("missing entry {name:?}")))?;
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|error| reject(format!("unreadable entry {name:?}: {error}")))?;
+        if name == REQUIRED[0] && entry.size() < 4 {
+            return Err(reject("version entry is truncated".into()));
+        }
     }
     Ok(())
 }
