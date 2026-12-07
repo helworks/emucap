@@ -1,6 +1,22 @@
 use emucap::live::recording_capability::RecordingCapabilityOrigin;
 use emucap::live::runtime::ExecutionProfileIdentity;
 
+/// Copy the ready status facts a caller needs from the launch reply itself: the guest state and,
+/// for a controlled launch, its `launch_start` (entry boundary, pinned real-time clock, EEPROM
+/// identity). Ordinary launches have no `launch_start` and get none.
+pub(super) fn insert_ready_launch_fields(outcome: &mut serde_json::Value, ready_status: &serde_json::Value) {
+    let Some(obj) = outcome.as_object_mut() else {
+        return;
+    };
+    obj.insert(
+        "state".into(),
+        ready_status.get("state").cloned().unwrap_or(serde_json::Value::Null),
+    );
+    if let Some(launch_start) = ready_status.get("launch_start").filter(|value| !value.is_null()) {
+        obj.insert("launch_start".into(), launch_start.clone());
+    }
+}
+
 pub(super) fn controlled_launch_contract_error(
     controlled_start: bool,
     repeatable: bool,

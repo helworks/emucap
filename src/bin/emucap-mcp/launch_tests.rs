@@ -2960,6 +2960,30 @@ fn launch_sound_admission_matches_the_documented_adapters() {
 }
 
 #[test]
+fn launch_reply_carries_the_ready_launch_start_including_its_clock() {
+    let ready = serde_json::json!({
+        "state": "frozen",
+        "launch_start": {
+            "controlled": true,
+            "boundary": "pre_first_instruction",
+            "real_time_clock": {"mode": "fixed", "value": "2020-03-04T00:00:00"},
+            "eeprom": {"source": "inventory", "pinned": true, "initial_sha256": "ab"}
+        }
+    });
+    let mut outcome = serde_json::json!({"launched": true});
+    insert_ready_launch_fields(&mut outcome, &ready);
+    assert_eq!(outcome["state"], "frozen");
+    assert_eq!(outcome["launch_start"], ready["launch_start"]);
+    assert_eq!(outcome["launch_start"]["real_time_clock"]["value"], "2020-03-04T00:00:00");
+    assert_eq!(outcome["launch_start"]["eeprom"]["pinned"], true);
+
+    let mut ordinary = serde_json::json!({"launched": true});
+    insert_ready_launch_fields(&mut ordinary, &serde_json::json!({"state": "running"}));
+    assert_eq!(ordinary["state"], "running");
+    assert!(ordinary.get("launch_start").is_none());
+}
+
+#[test]
 fn controlled_launch_refuses_an_unsupported_adapter_before_spawn() {
     let tmp = tempfile::tempdir().unwrap();
     let content = tmp.path().join("game.nds");

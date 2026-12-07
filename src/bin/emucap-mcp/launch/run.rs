@@ -698,18 +698,12 @@ pub(crate) fn make_launch(
         annotate_failure_logs(&mut failure, failure_logs);
         return failure;
     }
+    insert_ready_launch_fields(&mut outcome, &ready_status);
     if let Some(obj) = outcome.as_object_mut() {
         obj.insert("launch_id".into(), serde_json::json!(prepared.launch_id()));
         obj.insert("runtime_instance".into(), manifest.public_value());
         obj.insert("ready".into(), serde_json::json!(true));
         obj.insert("connected".into(), serde_json::json!(true));
-        obj.insert(
-            "state".into(),
-            ready_status
-                .get("state")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        );
         obj.insert(
             "next_action".into(),
             serde_json::json!(
