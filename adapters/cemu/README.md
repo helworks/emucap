@@ -20,6 +20,12 @@ headers) and appends SPIRV-Tools to the link. `host/apply-hooks.py` edits the wo
 - `vpad.cpp`: channel 0 GamePad buttons come from the producer while it is connected.
 - `glFunctions.h`: loads `glReadBuffer`/`glReadPixels`.
 
+`host/apply-wuhb-hooks.py` also preserves the requested parent directory while
+resolving WUHB directory/file hash collisions. Both clean builds and the
+incremental continuation preparation apply this reader fix; archive contents
+are unchanged. `python3 adapters/cemu/tests/test-wuhb-reader.py` exercises the
+production reader with colliding same-named files and directories.
+
 `host/apply-det-hooks.py` adds the deterministic mode (`host/emucap_cemu_det.cpp`); every edit is
 gated on `EMUCAP_DETERMINISTIC`, which the wrapper sets for managed launches:
 
@@ -96,3 +102,11 @@ Native checks: `bash adapters/cemu/tests/test-cpu.sh`,
 `python3 adapters/cemu/tests/test-det-hooks.py`, and `python3 adapters/cemu/tests/test-det-policies.py`.
 The latter compiles exact transformed function bodies with stub dependencies and checks both
 baseline failure and fixed behavior; it is not a full-console integration test.
+
+The current Linux WUHB-reader binary (`72cfe57e418eb09bf42b24b36b81fbf1c45909499d8c5371bde7c61f64561bd6`)
+passed the existing homebrew replay protocol again on 2026-12-06: original,
+two loads and an independent-process load agree in full accessible MEM1/MEM2
+and saved PPC context/cycle digests plus the PNG at frames 322, 326 and 344.
+The CPU-only digest mutation is rejected while RAM agrees. This extends the
+bounded fixture evidence to the later reader binary and current package;
+the general-console limitations above remain.

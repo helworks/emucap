@@ -41,7 +41,8 @@ mkdir -p "$SRC/src/Cafe/emucap"
 cp "$HERE"/host/*.cpp "$HERE"/host/*.h "$HERE/../_common/emucap_producer.h" \
   "$HERE/../_common/emucap_producer.cpp" "$HERE/../_common/emucap_front_auth.h" "$SRC/src/Cafe/emucap/"
 printf '#define EMUCAP_BUILD_ID "%s"\n' "$BUILD_ID" >"$SRC/src/Cafe/emucap/emucap_build_id.h"
-(cd "$SRC" && python3 "$HERE/host/apply-hooks.py" && python3 "$HERE/host/apply-det-hooks.py")
+(cd "$SRC" && python3 "$HERE/host/apply-hooks.py" && python3 "$HERE/host/apply-det-hooks.py" && python3 "$HERE/host/apply-wuhb-hooks.py")
+python3 "$HERE/tests/test-wuhb-reader.py" --source "$SRC"
 
 BUILD="$SRC/build-emucap"
 rm -f "$BUILD/CMakeCache.txt"
