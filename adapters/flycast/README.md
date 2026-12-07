@@ -56,6 +56,9 @@ restore. Create new checkpoints with the maintained producer. Invalid header fie
 are also rejected before changing the machine; the native payload still uses upstream validation.
 Managed states are limited to 512 MiB, including the header, on both save and load.
 Load checks the opened regular file and fixed header before allocating its payload.
+The state holds guest state only: `status.frame` is this session's vblank count and keeps counting
+forward across a load (registers and memory go back; the frame number does not). The load reply
+declares this with `frame_counter_continuous: false` and the current `frame`.
 
 `read_memory_batch` reads up to 64 ranges (64 KiB) of `ram`, `vram` and `aica` at one frozen stop
 (vblank park or exec breakpoint) from their backing host arrays. `debug.execution_speed` sets an

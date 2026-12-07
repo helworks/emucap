@@ -1050,7 +1050,11 @@ void handle_load_state(long id, const std::string& line) {
 		std::lock_guard<std::mutex> lk(g_fb_mtx);
 		g_fb_fresh = false;
 	}
-	reply_ok(id, "{\"status\":\"completed\"}");
+	// The managed state holds guest state only. The adapter frame counter (vblanks counted by this
+	// session) is not part of it and keeps counting forward across a load; say so in the reply.
+	const char* run_state = g_frozen && g_step_remaining == 0 ? "frozen" : "running";
+	reply_ok(id, std::string("{\"status\":\"completed\",\"state\":\"") + run_state + "\",\"frame\":"
+		+ std::to_string(g_frame) + ",\"frame_counter_continuous\":false,\"frame_counter\":\"host_session\"}");
 }
 
 // ── breakpoint(exec) ─────────────────────────────────────────
