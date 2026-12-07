@@ -113,6 +113,18 @@ pub fn flycast_spec(binary: &Path, log_path: &Path, opts: &SpecOpts) -> LaunchSp
     spec.runtime_env(opts.runtime)
 }
 
+/// Enable only the native libogc UART report category on an owned benchmark/probe launch.
+/// The ordinary profile is returned unchanged when the caller has not opted in explicitly.
+pub fn dolphin_benchmark_logging_spec(spec: LaunchSpec, enabled: bool) -> LaunchSpec {
+    if !enabled {
+        return spec;
+    }
+    spec.args([
+        "--config=Logger.Options.WriteToConsole=True",
+        "--config=Logger.Logs.OSREPORT=True",
+    ])
+}
+
 /// Dolphin (GameCube / Wii). The launcher resolves and copies the compatible native fork, then
 /// provides a generation-owned user directory. GUI batch mode hides only the game list while retaining the
 /// render window; the no-GUI build explicitly selects the headless window platform.

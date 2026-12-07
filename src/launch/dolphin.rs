@@ -466,6 +466,8 @@ pub fn launch(launch: &Launch) -> std::io::Result<u32> {
         &host_build.patchset_sha256,
     );
     let spec = controlled_start_spec(spec, launch.start_frozen);
+    let logging = std::env::var("EMUCAP_DOLPHIN_BENCHMARK_LOG").ok();
+    let spec = super::spec::dolphin_benchmark_logging_spec(spec, logging.as_deref() == Some("1"));
     let pid = super::spawn_detached(&spec)?;
     if launch.display {
         super::spawn_display_caffeinate(pid);

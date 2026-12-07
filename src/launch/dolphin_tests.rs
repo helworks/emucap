@@ -417,3 +417,35 @@ fn controlled_start_adds_boot_pause_env_and_deterministic_core_settings() {
         );
     }
 }
+
+#[test]
+fn benchmark_uart_logging_default_preserves_the_complete_launch_spec() {
+    let base = super::super::LaunchSpec::new("native", "native.log")
+        .arg("--exec=unchanged.gcm").env("EMUCAP_NAME", "original");
+    let before = base.clone();
+    assert_eq!(super::super::spec::dolphin_benchmark_logging_spec(base, false), before);
+}
+
+#[test]
+fn benchmark_uart_logging_enables_only_console_and_exi_uart_category() {
+    let base = super::super::LaunchSpec::new("native", "native.log")
+        .arg("--exec=unchanged.gcm").env("EMUCAP_NAME", "original");
+    let mut expected = base.clone();
+    expected.args.extend([
+        "--config=Logger.Options.WriteToConsole=True".to_owned(),
+        "--config=Logger.Logs.OSREPORT=True".to_owned(),
+    ]);
+    assert_eq!(super::super::spec::dolphin_benchmark_logging_spec(base, true), expected);
+}
+
+#[test]
+fn benchmark_uart_logging_preserves_native_controlled_start_settings() {
+    let base = super::super::LaunchSpec::new("native", "native.log");
+    let frozen = controlled_start_spec(base, true);
+    let mut expected = frozen.clone();
+    expected.args.extend([
+        "--config=Logger.Options.WriteToConsole=True".to_owned(),
+        "--config=Logger.Logs.OSREPORT=True".to_owned(),
+    ]);
+    assert_eq!(super::super::spec::dolphin_benchmark_logging_spec(frozen, true), expected);
+}
