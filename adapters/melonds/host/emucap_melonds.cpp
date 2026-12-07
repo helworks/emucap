@@ -15,6 +15,7 @@
 #include "Args.h"
 
 #include "emucap_producer.h"
+#include "emucap_frame_stream.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -421,6 +422,8 @@ private:
 	bool fresh_ = false;
 };
 
+using emucap_frame_stream::FrameStream;  // optional EMUCAP_FRAME_STREAM output
+
 void usage() {
 	std::fprintf(stderr, "usage: emucap-melonds-host --rom <file.nds> [--jit] [--frames N] [--dump-png out.png]\n");
 }
@@ -454,6 +457,7 @@ int main(int argc, char** argv) {
 	emucap_producer::Producer producer(backend);
 	const bool managed = producer.start();
 	producer.entry();
+	FrameStream stream;
 
 	using clock = std::chrono::steady_clock;
 	const auto period = std::chrono::nanoseconds((long long)(1e9 / 59.8261));
@@ -465,6 +469,14 @@ int main(int argc, char** argv) {
 		backend.nds().RunFrame();
 		while (backend.nds().SPU.ReadOutput(audio.data(), 2048) > 0) {}
 		backend.frame_done();
+		if (stream.enabled()) {
+			// The presented image (top over bottom, as screenshot); the frame number this frame completes.
+			GPU& gpu = backend.nds().GPU;
+			const u32* top = gpu.Framebuffer[gpu.FrontBuffer][0].get();
+			const u32* bottom = gpu.Framebuffer[gpu.FrontBuffer][1].get();
+			if (top && bottom)
+				stream.push(top, 256 * 192 * 4, bottom, 256 * 192 * 4, 256, 384, 2, managed ? producer.frame() + 1 : (uint64_t)run + 1);
+		}
 		if (!managed) {
 			run++;
 			if (frames_unmanaged >= 0 && run >= frames_unmanaged) break;
@@ -491,6 +503,7 @@ int main(int argc, char** argv) {
 		else
 			std::fprintf(stderr, "[emucap] screenshot failed: %s\n", error.c_str());
 	}
+	stream.stop();
 	producer.stop();
 	return 0;
 }

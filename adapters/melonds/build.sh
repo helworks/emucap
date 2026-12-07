@@ -36,7 +36,7 @@ HOST="$SRC/src/frontend/emucap"
 mkdir -p "$HOST"
 cp "$HERE/host/emucap_melonds.cpp" "$HERE/host/CMakeLists.txt" "$HOST/"
 cp "$HERE/../_common/emucap_producer.h" "$HERE/../_common/emucap_producer.cpp" \
-  "$HERE/../_common/emucap_front_auth.h" "$HOST/"
+  "$HERE/../_common/emucap_front_auth.h" "$HERE/../_common/emucap_frame_stream.h" "$HOST/"
 printf '\nadd_subdirectory(src/frontend/emucap)\n' >>"$SRC/CMakeLists.txt"
 
 EMUCAP_REV="$(git -C "$HERE/../.." rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"

@@ -9,6 +9,7 @@
 #include "libretro.h"
 
 #include "emucap_producer.h"
+#include "emucap_frame_stream.h"
 
 #include <dlfcn.h>
 
@@ -170,6 +171,8 @@ bool environment(unsigned cmd, void* data) {
 	}
 }
 
+uint64_t g_presented = 0;  // frames converted by video_refresh (read by the optional frame stream)
+
 void video_refresh(const void* data, unsigned width, unsigned height, size_t pitch) {
 	if (!data || data == RETRO_HW_FRAME_BUFFER_VALID || width == 0 || height == 0) return;
 	g.frame.width = (int)width;
@@ -198,6 +201,7 @@ void video_refresh(const void* data, unsigned width, unsigned height, size_t pit
 		}
 	}
 	g.frame_fresh = true;
+	g_presented++;
 }
 
 void audio_sample(int16_t, int16_t) {}
@@ -430,6 +434,8 @@ private:
 	std::vector<std::pair<std::string, uint64_t>> bases_;
 };
 
+using emucap_frame_stream::FrameStream;  // optional EMUCAP_FRAME_STREAM output
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -492,6 +498,8 @@ int main(int argc, char** argv) {
 	emucap_producer::Producer producer(backend);
 	const bool managed = producer.start();
 	producer.entry();
+	FrameStream stream;
+	uint64_t streamed = g_presented;
 
 	using clock = std::chrono::steady_clock;
 	const auto period = std::chrono::nanoseconds((long long)(1e9 / fps));
@@ -501,6 +509,12 @@ int main(int argc, char** argv) {
 		if (g.has_frame_time && g.frame_time.callback) g.frame_time.callback((retro_usec_t)(1e6 / fps));
 		c.run();
 		if (g.has_audio_cb && g.audio_cb.callback) g.audio_cb.callback();
+		if (stream.enabled() && g_presented != streamed && !g.frame.rgb.empty()) {
+			// Only frames the core presented in this retro_run; the frame number this frame completes.
+			streamed = g_presented;
+			stream.push(g.frame.rgb.data(), g.frame.rgb.size(), nullptr, 0, (uint32_t)g.frame.width, (uint32_t)g.frame.height, 1,
+				managed ? producer.frame() + 1 : (uint64_t)run + 1);
+		}
 		if (!managed) {
 			run++;
 			if (frames_unmanaged >= 0 && run >= frames_unmanaged) break;
@@ -526,6 +540,7 @@ int main(int argc, char** argv) {
 		else
 			std::fprintf(stderr, "[emucap] no frame to write %s\n", error.c_str());
 	}
+	stream.stop();
 	producer.stop();
 	std::fflush(stderr);
 	// Skip core teardown: the managed generation is ended by process termination.

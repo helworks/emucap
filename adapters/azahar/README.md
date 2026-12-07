@@ -47,6 +47,7 @@ card the title writes to.
   not offered because the libretro core also uses it to toggle the screen layout. `pointer`
   `{x, y, down}` in screenshot coordinates drives the touch screen.
 - `screenshot` is the core's default stacked layout (400x480: top screen above the bottom screen).
+- Optional `EMUCAP_FRAME_STREAM=<file or FIFO>` appends every presented frame (same layout, RGB24) with a 56-byte header (`EFS1`, size, format, guest frame, monotonic/realtime ns, drop count); a bounded queue drops frames rather than block the emulator. Unset: no effect.
 - Memory: `fcram` (physical FCRAM, offset-based, batch-readable), `vaddr` (current process
   virtual space, read-only, unmapped bytes fail the read), `vram` (from the libretro memory map).
 - `get_state` reports ARM11 `cpu.r0`..`cpu.r14`, `cpu.pc`, `cpu.cpsr` per core (`arm11` is the

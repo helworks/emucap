@@ -30,6 +30,7 @@ firmware writes and RTC writes stay in memory; a launch generation never writes 
 - `set_input` buttons: `a b select start right left up down r l x y`, port 0 only. A `pointer`
   object `{x, y, down}` in screenshot coordinates drives the touch screen (y >= 192).
 - `screenshot` stacks the top screen over the bottom screen (256x384 PNG).
+- Optional `EMUCAP_FRAME_STREAM=<file or FIFO>` appends every presented frame (same 256x384 layout, XRGB8888) with a 56-byte header (`EFS1`, size, format, guest frame, monotonic/realtime ns, drop count); a bounded queue drops frames rather than block the emulator. Unset: no effect.
 - Memory types: `main` (4 MiB), `shared_wram`, `arm7_wram`, `itcm`, `dtcm` (all offset-based and
   batch-readable) and `arm9`, the ARM9 bus view (not batch-readable; reads can touch I/O).
 - `get_state` reports `arm9` (default) or `arm7` registers (`cpu.r0`..`cpu.r15`, `cpu.pc`,
