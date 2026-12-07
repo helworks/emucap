@@ -45,6 +45,7 @@
 #include <cerrno>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -124,7 +125,7 @@ constexpr uint64_t kPhysicalSize = 512ull << 20;
 constexpr uint32_t kPageSize = 4096;
 
 bool virtual_range_readable(xe::Memory* memory, uint64_t address, size_t length, bool write) {
-	if (length == 0 || address + length > (1ull << 32)) return false;
+	if (length == 0 || address >= (1ull << 32) || length > (1ull << 32) - address) return false;
 	const uint64_t first = address & ~uint64_t(kPageSize - 1);
 	for (uint64_t page = first; page < address + length; page += kPageSize) {
 		auto* heap = memory->LookupHeap((uint32_t)page);
@@ -239,15 +240,16 @@ public:
 		regions_.push_back({"main", kPhysicalSize, true, true,
 			[](uint64_t a, uint8_t* out, size_t n) {
 				auto* emu = emulator();
-				if (!emu || n == 0 || a + n > kPhysicalSize) return false;
+				if (!emu || n == 0 || a >= kPhysicalSize || n > kPhysicalSize - a) return false;
 				std::memcpy(out, emu->memory()->TranslatePhysical((uint32_t)a), n);
 				return true;
 			},
 			[](uint64_t a, const uint8_t* in, size_t n) {
 				auto* emu = emulator();
-				if (!emu || n == 0 || a + n > kPhysicalSize) return false;
-				std::memcpy(emu->memory()->TranslatePhysical((uint32_t)a), in, n);
+				if (!emu || n == 0 || a >= kPhysicalSize || n > kPhysicalSize - a) return false;
+				// Prepare the complete journal event before the non-throwing byte copy.
 				log_write(1, (uint32_t)a, in, n);
+				std::memcpy(emu->memory()->TranslatePhysical((uint32_t)a), in, n);
 				return true;
 			}});
 		// The title's 32-bit virtual address space; reads and writes need committed pages with
@@ -262,8 +264,8 @@ public:
 			[](uint64_t a, const uint8_t* in, size_t n) {
 				auto* emu = emulator();
 				if (!emu || !virtual_range_readable(emu->memory(), a, n, true)) return false;
-				std::memcpy(emu->memory()->TranslateVirtual((uint32_t)a), in, n);
 				log_write(2, (uint32_t)a, in, n);
+				std::memcpy(emu->memory()->TranslateVirtual((uint32_t)a), in, n);
 				return true;
 			}});
 	}
@@ -282,8 +284,11 @@ public:
 		uint16_t bits = 0;
 		for (size_t i = 0; i < sizeof(kButtons) / sizeof(kButtons[0]); i++)
 			if (mask & (1ull << i)) bits |= kButtons[i].bit;
-		const uint16_t previous = g_pad_buttons.exchange(bits);
+		// Allocate/publish the replay event before the noexcept device store. If
+		// journal growth throws, the failed input must leave the old pad intact.
+		const uint16_t previous = g_pad_buttons.load();
 		if (xe::Clock::emucap_deterministic() && previous != bits) log_input(bits);
+		g_pad_buttons.store(bits);
 	}
 	void cpu_state(std::vector<CpuState>& out) override {
 		out.clear();
@@ -338,19 +343,43 @@ public:
 		const char* wrapper = std::getenv("EMUCAP_XENIA_WRAPPER");
 		const char* base = std::getenv("EMUCAP_XENIA_BASE_HOME");
 		if (!wrapper || !wrapper[0] || !base || !base[0]) { error = "Xenia restart wrapper is not configured"; return false; }
+		// POSIX environment updates may invalidate pointers returned by getenv.
+		const std::string executable(wrapper), base_home(base), content(content_);
 		const char* count = std::getenv("EMUCAP_XENIA_RESTARTS");
 		const unsigned restarts = (count ? (unsigned)std::strtoul(count, nullptr, 10) : 0u) + 1;
 		std::string home;
-		if (!emucap_xenia_replay::restart_profile(base, restarts, home, error)) return false;
-		const std::string path = home + ".replay";
+		if (!emucap_xenia_replay::restart_profile(base_home, restarts, home, error)) return false;
+		const std::string path = home + "/state.replay";
 		if (!emucap_producer::write_file_atomic(path, payload, error)) return false;
-		setenv("EMUCAP_XENIA_REPLAY", path.c_str(), 1);
-		setenv("EMUCAP_XENIA_RESTARTS", std::to_string(restarts).c_str(), 1);
-		setenv("EMUCAP_GENERATION_HOME", home.c_str(), 1);
+		const std::vector<std::pair<const char*, std::string>> updates{
+			{"EMUCAP_XENIA_REPLAY", path},
+			{"EMUCAP_XENIA_RESTARTS", std::to_string(restarts)},
+			{"EMUCAP_GENERATION_HOME", home}};
+		std::vector<std::optional<std::string>> previous;
+		for (const auto& update : updates) {
+			const char* value = std::getenv(update.first);
+			previous.push_back(value ? std::optional<std::string>(value) : std::nullopt);
+		}
+		auto rollback = [&] {
+			bool restored = true;
+			for (size_t i = 0; i < updates.size(); ++i) {
+				const int result = previous[i] ? setenv(updates[i].first, previous[i]->c_str(), 1)
+					: unsetenv(updates[i].first);
+				restored = result == 0 && restored;
+			}
+			if (!restored) error += "; failed to restore restart environment";
+		};
+		for (const auto& update : updates) {
+			if (setenv(update.first, update.second.c_str(), 1) != 0) {
+				error = std::string("cannot configure restart environment: ") + std::strerror(errno);
+				rollback();
+				return false;
+			}
+		}
 		std::fflush(stderr);
-		execl(wrapper, wrapper, "--rom", content_.c_str(), (char*)nullptr);
+		execl(executable.c_str(), executable.c_str(), "--rom", content.c_str(), (char*)nullptr);
 		error = std::string("exec failed: ") + std::strerror(errno);
-		unsetenv("EMUCAP_XENIA_REPLAY");
+		rollback();
 		return false;
 	}
 	bool capture(FrameImage& image, std::string& error) override {
