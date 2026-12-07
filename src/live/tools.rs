@@ -675,7 +675,8 @@ pub fn step(
     unit: StepUnit,
     cpu: Option<&str>,
 ) -> Result<ToolOutput, LinkError> {
-    validate_sync_advance("step", count)?;
+    // A zero step would let an adapter clamp it into a one-unit advance; reject it centrally.
+    validate_positive_sync_advance("step", count)?;
     let required = unit.capability_method();
     if !link
         .capabilities()

@@ -142,6 +142,19 @@ fn step_routes_public_units_to_compatible_wire_methods() {
 }
 
 #[test]
+fn step_rejects_a_zero_count_before_any_adapter_call() {
+    for unit in [StepUnit::Frames, StepUnit::Instructions, StepUnit::InputPolls] {
+        let mut link = Rec::new("frozen", &[]).with_methods(&["step", "step_instructions", "step_input_polls"]);
+        let error = step(&mut link, 0, unit, None).unwrap_err();
+        assert!(
+            matches!(error, LinkError::Emulator { ref kind, .. } if kind == "bad_params"),
+            "{error:?}"
+        );
+        assert!(link.calls.is_empty(), "a zero step must not reach the adapter");
+    }
+}
+
+#[test]
 fn step_rejects_units_missing_from_adapter_capabilities() {
     let mut link = Rec::new("frozen", &[]).with_methods(&["step"]);
     let error = step(&mut link, 1, StepUnit::Instructions, None).unwrap_err();
