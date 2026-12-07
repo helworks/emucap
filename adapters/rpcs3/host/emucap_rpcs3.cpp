@@ -119,7 +119,9 @@ public:
 		auto read = [](uint64_t a, uint8_t* out, size_t n) {
 			if (n == 0 || a + n > (1ull << 32)) return false;
 			if (!vm::check_addr((u32)a, vm::page_readable, (u32)n)) return false;
-			std::memcpy(out, vm::g_base_addr + a, n);
+			// Read through the unprotected sudo mirror: a frozen guest's RSX/surface-cache pages can be
+			// access-protected in the g_base_addr view even though vm::check_addr reports them readable.
+			std::memcpy(out, vm::g_sudo_addr + a, n);
 			return true;
 		};
 		auto write = [](uint64_t a, const uint8_t* in, size_t n) {
