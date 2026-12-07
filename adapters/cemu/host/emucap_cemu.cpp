@@ -31,8 +31,10 @@
 #include <atomic>
 #include <algorithm>
 #include <cstdio>
+#include <cerrno>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -145,14 +147,26 @@ public:
 		};
 		auto write = [](uint64_t a, const uint8_t* in, size_t n) {
 			if (n == 0 || a + n > (1ull << 32)) return false;
-			if (!write_guest((uint32_t)a, in, n)) return false;
-			if (emucap_det_enabled()) {
-				LoggedInput e;
-				e.frame = current_frame();
-				e.kind = 1;
-				e.value = (uint32_t)a;
-				e.data.assign(in, in + n);
-				g_log.push_back(std::move(e));
+			const bool journal = emucap_det_enabled();
+			if (journal) {
+				try {
+					LoggedInput e;
+					e.frame = current_frame();
+					e.kind = 1;
+					e.value = (uint32_t)a;
+					e.data.assign(in, in + n);
+					g_log.push_back(std::move(e));
+				} catch (const std::bad_alloc& allocation) {
+					std::fprintf(stderr, "[emucap] cannot prepare replay memory write: %s\n", allocation.what());
+					errno = ENOMEM;
+					return false;
+				}
+			}
+			// This owner serializes the callback. write_guest validates the complete
+			// mapped span before memcpy; every false return precedes any byte effect.
+			if (!write_guest((uint32_t)a, in, n)) {
+				if (journal) g_log.pop_back();
+				return false;
 			}
 			return true;
 		};
@@ -210,25 +224,56 @@ public:
 		std::vector<LoggedInput> log;
 		if (!decode_log(payload, logged_frame, digest, log, error)) return false;
 		if (logged_frame != frame) { error = "savestate frame does not match its input log"; return false; }
-		const char* wrapper = std::getenv("EMUCAP_CEMU_WRAPPER");
-		const char* base = std::getenv("EMUCAP_CEMU_BASE_HOME");
-		if (!wrapper || !wrapper[0] || !base || !base[0]) { error = "EMUCAP_CEMU_WRAPPER/EMUCAP_CEMU_BASE_HOME are not set"; return false; }
+		const char* wrapper_env = std::getenv("EMUCAP_CEMU_WRAPPER");
+		const char* base_env = std::getenv("EMUCAP_CEMU_BASE_HOME");
+		if (!wrapper_env || !wrapper_env[0] || !base_env || !base_env[0]) { error = "EMUCAP_CEMU_WRAPPER/EMUCAP_CEMU_BASE_HOME are not set"; return false; }
+		// getenv storage must not be retained across the environment changes below.
+		const std::string wrapper(wrapper_env), base(base_env);
+		struct SavedEnvironment { const char* name; bool present; std::string value; };
+		auto snapshot = [](const char* name) {
+			const char* value = std::getenv(name);
+			return SavedEnvironment{name, value != nullptr, value ? value : ""};
+		};
+		const SavedEnvironment saved[] = {snapshot("EMUCAP_CEMU_REPLAY"),
+			snapshot("EMUCAP_CEMU_RESTARTS"), snapshot("EMUCAP_GENERATION_HOME")};
+		auto restore_environment = [&]() {
+			bool restored = true;
+			for (const auto& entry : saved) {
+				const int result = entry.present ? setenv(entry.name, entry.value.c_str(), 1) : unsetenv(entry.name);
+				if (result != 0) restored = false;
+			}
+			return restored;
+		};
 		const char* restarts_text = std::getenv("EMUCAP_CEMU_RESTARTS");
 		const unsigned restarts = (restarts_text ? (unsigned)std::strtoul(restarts_text, nullptr, 10) : 0u) + 1;
 		// A fresh profile per restart: the guest may have written to the old one (save data).
-		const std::string home = std::string(base) + "/restart-" + std::to_string(restarts);
-		mkdir(home.c_str(), 0755);
-		const std::string replay = home + ".replay";
+		const std::string restart_count = std::to_string(restarts);
+		const std::string home = base + "/restart-" + restart_count;
+		if (mkdir(home.c_str(), 0755) != 0) {
+			const int create_error = errno;
+			error = std::string("cannot create fresh Cemu restart profile: ") + std::strerror(create_error);
+			return false;
+		}
+		// Keep the journal and writer temporary inside the exclusively created profile.
+		// A sibling may be an existing operator checkpoint and must not be replaced.
+		const std::string replay = home + "/restart.replay";
 		std::string write_error;
 		if (!emucap_producer::write_file_atomic(replay, payload, write_error)) { error = write_error; return false; }
-		setenv("EMUCAP_CEMU_REPLAY", replay.c_str(), 1);
-		setenv("EMUCAP_CEMU_RESTARTS", std::to_string(restarts).c_str(), 1);
-		setenv("EMUCAP_GENERATION_HOME", home.c_str(), 1);
+		if (setenv("EMUCAP_CEMU_REPLAY", replay.c_str(), 1) != 0
+			|| setenv("EMUCAP_CEMU_RESTARTS", restart_count.c_str(), 1) != 0
+			|| setenv("EMUCAP_GENERATION_HOME", home.c_str(), 1) != 0) {
+			const int environment_error = errno;
+			const bool restored = restore_environment();
+			error = std::string("cannot prepare Cemu restart environment: ") + std::strerror(environment_error);
+			if (!restored) error += "; environment rollback failed";
+			return false;
+		}
 		std::fflush(stderr);
-		const std::string content = content_;
-		execl(wrapper, wrapper, "--rom", content.c_str(), (char*)nullptr);
-		error = std::string("exec ") + wrapper + " failed: " + std::strerror(errno);
-		unsetenv("EMUCAP_CEMU_REPLAY");
+		execl(wrapper.c_str(), wrapper.c_str(), "--rom", content_.c_str(), (char*)nullptr);
+		const int exec_error = errno;
+		const bool restored = restore_environment();
+		error = std::string("Cemu restart exec failed: ") + std::strerror(exec_error);
+		if (!restored) error += "; environment rollback failed";
 		return false;
 	}
 	bool capture(FrameImage& image, std::string& error) override {
