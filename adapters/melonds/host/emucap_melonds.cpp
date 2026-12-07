@@ -352,11 +352,41 @@ public:
 	bool load_state(const std::vector<uint8_t>& data, std::string& error) override {
 		if (data.size() < 4) { error = "savestate payload is truncated"; return false; }
 		std::vector<uint8_t> payload(data.begin(), data.end() - 4);
+		// Keep the current machine (state and presented image) so a payload melonDS rejects leaves
+		// the guest where it was instead of on a freshly booted machine.
+		std::vector<uint8_t> prior;
+		{
+			Savestate cur;
+			if (!cur.Error && nds_->DoSavestate(&cur) && !cur.Error) {
+				cur.Finish();
+				const u8* p = (const u8*)cur.Buffer();
+				prior.assign(p, p + cur.Length());
+			}
+		}
+		std::vector<u32> shown[2];
+		for (int s = 0; s < 2; s++) {
+			const u32* src = nds_->GPU.Framebuffer[nds_->GPU.FrontBuffer][s].get();
+			if (src) shown[s].assign(src, src + 256 * 192);
+		}
+		const bool was_fresh = fresh_;
 		if (!boot(error)) return false;
 		Savestate state(payload.data(), (u32)payload.size(), false);
 		if (state.Error || !nds_->DoSavestate(&state) || state.Error) {
 			std::string ignored;
 			boot(ignored);
+			if (!prior.empty()) {
+				Savestate back(prior.data(), (u32)prior.size(), false);
+				if (!back.Error && nds_->DoSavestate(&back) && !back.Error) {
+					for (int s = 0; s < 2; s++) {
+						u32* dst = nds_->GPU.Framebuffer[nds_->GPU.FrontBuffer][s].get();
+						if (dst && shown[s].size() == 256 * 192) std::memcpy(dst, shown[s].data(), 256 * 192 * sizeof(u32));
+					}
+					fresh_ = was_fresh;
+					error = "melonDS rejected the savestate; the previous machine state was kept";
+					return false;
+				}
+				boot(ignored);
+			}
 			error = "melonDS rejected the savestate; the machine was rebooted";
 			return false;
 		}
