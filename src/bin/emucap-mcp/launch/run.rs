@@ -206,6 +206,16 @@ pub(crate) fn make_launch(
             "adapter": adapter,
         });
     }
+    if a.start_frozen && adapter == "ppsspp" && a.display == Some(true) {
+        // The PPSSPPSDL GUI boots without the debugger entry halt, so no pre-first-instruction
+        // boundary or pinned RTC can be proven; refuse before anything is spawned.
+        return serde_json::json!({
+            "launched": false,
+            "reason": "start_frozen requires the headless PPSSPP build; display:true boots without the debugger entry halt",
+            "system": system,
+            "adapter": adapter,
+        });
+    }
     let repeatable = a.execution_profile == Some(LaunchExecutionProfileArgs::Repeatable);
     if a.start_frozen && !adapter_supports_start_frozen(adapter) {
         return serde_json::json!({
@@ -1082,6 +1092,7 @@ pub(super) fn launch_ppsspp(
         session_token: token,
         runtime: Some(runtime),
         display,
+        start_frozen: a.start_frozen,
     };
     match ppsspp_launch::launch(&spec) {
         Ok(launched) => serde_json::json!({

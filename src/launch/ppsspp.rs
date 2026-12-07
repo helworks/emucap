@@ -99,6 +99,9 @@ pub struct Launch<'a> {
     /// already point at the GUI build when this is true (the caller resolves it via
     /// `resolve_gui_binary`). On macOS a caffeinate keeps the display awake while the window lives.
     pub display: bool,
+    /// Controlled start: the bridge proves the entry halt and pins the guest RTC base before any
+    /// guest instruction is released. Ordinary launches leave this false and are unchanged.
+    pub start_frozen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,6 +473,9 @@ fn bridge_spec(l: &Launch, ws_port: u16, native_debug_token: &str) -> LaunchSpec
     }
     if let Some(token) = l.session_token {
         spec = spec.env("EMUCAP_SESSION_TOKEN", token);
+    }
+    if l.start_frozen {
+        spec = spec.env("EMUCAP_PPSSPP_START_FROZEN", "1");
     }
     spec.runtime_env(l.runtime)
 }

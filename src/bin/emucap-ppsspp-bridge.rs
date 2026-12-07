@@ -49,6 +49,12 @@ fn main() -> anyhow::Result<()> {
     let ws = TungsteniteWs::connect(ppsspp_port, Duration::from_secs(8), &native_debug_token)
         .with_context(|| format!("connect PPSSPP debugger websocket at 127.0.0.1:{ppsspp_port}"))?;
     let mut bridge = PpssppBridge::new(ws);
+    if std::env::var_os("EMUCAP_PPSSPP_START_FROZEN").is_some_and(|value| value == "1") {
+        bridge
+            .adopt_controlled_start()
+            .map_err(|e| anyhow!(e.to_string()))
+            .context("controlled start at the PPSSPP debugger entry halt")?;
+    }
     let dependency =
         ProcessDependency::from_process_env().context("load emulator process dependency")?;
 

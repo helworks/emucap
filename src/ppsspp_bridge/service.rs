@@ -168,12 +168,16 @@ impl<T: WsTransport> PpssppBridge<T> {
         // debugger-halt indicator pause/resume/step_instructions act on, so `state` is derived from
         // that, not from `game.status`.
         let stepping = self.cpu_is_stepping()?;
+        if !stepping {
+            self.initial_entry_active = false;
+        }
         let pacing = self.native_pacing(json!({})).ok();
         let ppsspp_version = version
             .get("version")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        Ok(json!({
+        let launch_start = self.launch_start_value();
+        let mut value = json!({
             "connected": true,
             "system": "psp",
             "adapter": "ppsspp-rust-ws",
@@ -216,7 +220,12 @@ impl<T: WsTransport> PpssppBridge<T> {
                     "authority": "unavailable_until_bridge_input",
                 }),
             },
-        }))
+        });
+        if let Some(start) = launch_start {
+            value["host_features"] = json!(["controlled_start"]);
+            value["launch_start"] = start;
+        }
+        Ok(value)
     }
 
     /// Identity-guard handshake — the connect-time surface a caller inspects before trusting the
@@ -268,6 +277,10 @@ impl<T: WsTransport> PpssppBridge<T> {
         }
         if let Some(content) = &self.content {
             obj.insert("content".into(), json!(content.display().to_string()));
+        }
+        if let Some(start) = self.launch_start_value() {
+            obj.insert("host_features".into(), json!(["controlled_start"]));
+            obj.insert("launch_start".into(), start);
         }
         Ok(result)
     }

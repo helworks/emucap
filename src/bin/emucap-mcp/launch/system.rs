@@ -119,6 +119,7 @@ pub(super) fn adapter_supports_start_frozen(adapter: &str) -> bool {
             | "flycast"
             | "dolphin"
             | "pcsx2"
+            | "ppsspp"
     ) || super::producers::supports_start_frozen(adapter)
 }
 
@@ -126,7 +127,7 @@ pub(super) fn adapter_supports_start_frozen(adapter: &str) -> bool {
 /// long-established Mesen2, Mednafen and PCSX2 sessions, which keep their free-running default and
 /// advertise the frozen start through `start_frozen_contract`.
 pub(super) fn adapter_defaults_start_frozen(adapter: &str) -> bool {
-    adapter_supports_start_frozen(adapter) && !matches!(adapter, "mesen2" | "mednafen" | "pcsx2")
+    adapter_supports_start_frozen(adapter) && !matches!(adapter, "mesen2" | "mednafen" | "pcsx2" | "ppsspp")
 }
 
 pub(super) fn adapter_supports_sound(adapter: &str) -> bool {

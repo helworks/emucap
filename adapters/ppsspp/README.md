@@ -267,6 +267,13 @@ reaches the native 240 s budget returns `reason: "host_deadline"`.
   workflows that need matching immediate and consecutive post-load captures.
 - **Halt-on-start**: headless `--debugger` starts at the entry point; GUI launch normally runs
   and managed frozen launch pauses through the bridge. Native GUI debugging can select `-s`.
+- **Controlled start** (`launch(..., start_frozen: true)`, headless only): the bridge verifies the
+  debugger entry halt before any guest instruction runs and pins the guest RTC base to
+  2020-03-04T00:00:00Z through PPSSPP's own `replay.time.set`, then reads it back. PPSSPP otherwise
+  seeds that base from host time at boot and it reaches guest RAM within frames, so two cold starts
+  differ. `status.launch_start.real_time_clock` reports the pinned value and `host_features`
+  contains `controlled_start`. Ordinary launches are unchanged (host time, no `launch_start`). A
+  display:true launch runs immediately and cannot prove the entry halt, so it refuses `start_frozen`.
 - **Stop provenance**: receipts retain PPSSPP's native reason, related address and breakpoint hit.
   `poll_events` uses those fields first; PC and hit-count matching remain compatibility fallbacks
   for older producers. Simultaneous fallback-only memory hits remain best-effort.

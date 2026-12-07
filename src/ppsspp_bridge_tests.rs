@@ -269,6 +269,53 @@ fn step_frame_request_uses_exact_vblank_command_and_reports_frozen_terminal() {
     );
 }
 
+fn entry_halt_status() -> Value {
+    json!({"event":"cpu.status","memory_park_version":1,"stepping":true,"paused":false,"pc":0,"ticks":0})
+}
+
+#[test]
+fn controlled_start_pins_the_rtc_at_the_entry_halt_and_declares_it() {
+    let mut bridge = PpssppBridge::new(FakeWs::with(&[
+        ("cpu.status", entry_halt_status()),
+        ("replay.time.set", json!({"event":"replay.time.set"})),
+        ("replay.time.get", json!({"event":"replay.time.get","value": FIXED_RTC_BASE_SECONDS})),
+        // the halt is re-verified after the clock is pinned
+        ("cpu.status", entry_halt_status()),
+    ]));
+    bridge.adopt_controlled_start().unwrap();
+    assert_eq!(bridge.ws.calls[1], ("replay.time.set".into(), json!({"value": FIXED_RTC_BASE_SECONDS})));
+    let hello = bridge.hello().unwrap();
+    assert_eq!(hello["host_features"], json!(["controlled_start"]));
+    let start = &hello["launch_start"];
+    assert_eq!(start["controlled"], true);
+    assert_eq!(start["boundary"], "pre_first_instruction");
+    assert_eq!(start["real_time_clock"]["mode"], "fixed");
+    assert_eq!(start["real_time_clock"]["value"], "2020-03-04T00:00:00Z");
+}
+
+#[test]
+fn controlled_start_refuses_a_running_cpu_or_an_unconfirmed_clock() {
+    let running = json!({"event":"cpu.status","memory_park_version":1,"stepping":false,"paused":false,"pc":0,"ticks":0});
+    let mut bridge = PpssppBridge::new(FakeWs::with(&[("cpu.status", running)]));
+    assert!(bridge.adopt_controlled_start().is_err());
+    assert!(bridge.ws.calls.iter().all(|(event, _)| event != "replay.time.set"));
+    let mut bridge = PpssppBridge::new(FakeWs::with(&[
+        ("cpu.status", entry_halt_status()),
+        ("replay.time.set", json!({"event":"replay.time.set"})),
+        ("replay.time.get", json!({"event":"replay.time.get","value": 1_700_000_000u64})),
+    ]));
+    assert!(bridge.adopt_controlled_start().is_err());
+    assert!(bridge.hello().unwrap().get("host_features").is_none());
+}
+
+#[test]
+fn ordinary_launch_hello_has_no_controlled_start() {
+    let bridge = PpssppBridge::new(FakeWs::with(&[]));
+    let hello = bridge.hello().unwrap();
+    assert!(hello.get("host_features").is_none());
+    assert!(hello.get("launch_start").is_none());
+}
+
 #[test]
 fn step_with_zero_count_is_rejected_before_any_native_call() {
     // An explicit zero was clamped to one: the guest advanced a frame and the caller saw only a

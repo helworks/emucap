@@ -2962,7 +2962,7 @@ fn launch_sound_admission_matches_the_documented_adapters() {
 #[test]
 fn controlled_launch_refuses_an_unsupported_adapter_before_spawn() {
     let tmp = tempfile::tempdir().unwrap();
-    let content = tmp.path().join("game.pbp");
+    let content = tmp.path().join("game.nds");
     std::fs::write(&content, b"rom").unwrap();
     let mut link = NotConnectedPortLink::new();
 
@@ -2971,7 +2971,7 @@ fn controlled_launch_refuses_an_unsupported_adapter_before_spawn() {
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
-            system: Some("psp".into()),
+            system: Some("nds".into()),
             pc98_backend: None,
             psx_backend: None,
             nds_backend: None,
@@ -2991,6 +2991,43 @@ fn controlled_launch_refuses_an_unsupported_adapter_before_spawn() {
     assert_eq!(
         out["reason"],
         "start_frozen is not supported by the selected adapter"
+    );
+    assert_eq!(out["adapter"], "desmume_nds");
+    assert_eq!(link.calls, 1, "only the preflight status call is allowed");
+}
+
+#[test]
+fn ppsspp_controlled_launch_with_display_is_refused_before_spawn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let content = tmp.path().join("game.pbp");
+    std::fs::write(&content, b"rom").unwrap();
+    let mut link = NotConnectedPortLink::new();
+
+    let out = make_launch(
+        &mut link,
+        &LaunchArgs {
+            content_path: content.display().to_string(),
+            content_path2: None,
+            system: Some("psp".into()),
+            pc98_backend: None,
+            psx_backend: None,
+            nds_backend: None,
+            play_tape: None,
+            indirect_media_approval: None,
+            name: None,
+            display: Some(true),
+            sound: None,
+            pc98_sound_board: None,
+            start_frozen: true,
+            execution_profile: None,
+            replace: false,
+        },
+    );
+
+    assert_eq!(out["launched"], false, "{out}");
+    assert_eq!(
+        out["reason"],
+        "start_frozen requires the headless PPSSPP build; display:true boots without the debugger entry halt"
     );
     assert_eq!(out["adapter"], "ppsspp");
     assert_eq!(link.calls, 1, "only the preflight status call is allowed");
@@ -3783,9 +3820,20 @@ fn established_controlled_start_adapters_keep_a_running_default() {
 }
 
 #[test]
+fn ppsspp_advertises_a_controlled_start_without_making_it_the_default() {
+    // Ordinary PSP launches keep their previous arguments; start_frozen is an explicit opt-in.
+    let plan = start_frozen_plan("game.pbp", "psp", None);
+    assert_eq!(plan["adapter"], "ppsspp");
+    assert_eq!(plan["start_frozen_contract"]["supported"], true);
+    assert_eq!(plan["start_frozen_contract"]["boundary"], "pre_first_instruction");
+    assert_eq!(plan["start_frozen_contract"]["preferred"], false);
+    assert!(plan["preferred_launcher"]["args"].get("start_frozen").is_none());
+    assert!(adapter_supports_start_frozen("ppsspp"));
+}
+
+#[test]
 fn hosts_without_a_controlled_start_neither_advertise_nor_default_it() {
     for (file, system, adapter) in [
-        ("game.pbp", "psp", "ppsspp"),
         ("game.nds", "nds", "desmume_nds"),
     ] {
         let plan = start_frozen_plan(file, system, None);

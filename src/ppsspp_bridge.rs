@@ -326,7 +326,16 @@ pub struct PpssppBridge<T> {
     owned_control: bool,
     request_cancellation: Option<crate::live::link::RequestCancellation>,
     producer_ownership: Option<crate::live::temporal::owner::ProducerOwnership>,
+    /// Pinned guest RTC base (seconds) of a controlled start; None for ordinary launches.
+    controlled_rtc: Option<u64>,
+    /// The controlled entry boundary still holds (no mutating request has run since adoption).
+    initial_entry_active: bool,
 }
+
+/// Guest RTC base pinned for controlled starts: 2020-03-04T00:00:00Z, the same date the PCSX2
+/// controlled profile uses. PPSSPP otherwise seeds it from host time in __RtcInit, which reaches
+/// guest RAM within the first frames and makes two cold starts differ.
+pub const FIXED_RTC_BASE_SECONDS: u64 = 1_583_280_000;
 
 impl<T: WsTransport> PpssppBridge<T> {
     pub fn new(ws: T) -> Self {
@@ -370,7 +379,54 @@ impl<T: WsTransport> PpssppBridge<T> {
             owned_control: false,
             request_cancellation: None,
             producer_ownership: None,
+            controlled_rtc: None,
+            initial_entry_active: false,
         }
+    }
+
+    /// Adopt a controlled start: the CPU must still be at PPSSPPHeadless's debugger entry halt
+    /// (startBreak) and the pinned RTC base must read back exactly. Nothing is resumed.
+    pub fn adopt_controlled_start(&mut self) -> BridgeResult<()> {
+        if self.boundary_seq != 0 || self.controlled_rtc.is_some() {
+            return Err(BridgeError::BadState("controlled start adoption must precede guest control".into()));
+        }
+        if self.cpu_halt()? != debug::CpuHalt::Parked {
+            return Err(BridgeError::BadState(
+                "controlled start requires the debugger entry halt (PPSSPPHeadless --debugger); the CPU is not halted".into(),
+            ));
+        }
+        self.ws.call("replay.time.set", json!({ "value": FIXED_RTC_BASE_SECONDS }))?;
+        let readback = self.ws.call("replay.time.get", json!({}))?;
+        if readback.get("value").and_then(Value::as_u64) != Some(FIXED_RTC_BASE_SECONDS) {
+            return Err(BridgeError::Emulator(format!(
+                "controlled start RTC base did not read back as {FIXED_RTC_BASE_SECONDS}: {readback}"
+            )));
+        }
+        if self.cpu_halt()? != debug::CpuHalt::Parked {
+            return Err(BridgeError::BadState("CPU left the entry halt during controlled start".into()));
+        }
+        self.controlled_rtc = Some(FIXED_RTC_BASE_SECONDS);
+        self.initial_entry_active = true;
+        Ok(())
+    }
+
+    fn launch_start_value(&self) -> Option<Value> {
+        let seconds = self.controlled_rtc?;
+        Some(json!({
+            "requested_frozen": true,
+            "controlled": true,
+            "boundary": "pre_first_instruction",
+            "entry_boundary_active": self.initial_entry_active,
+            "current_boundary": if self.initial_entry_active { Some("pre_first_instruction") } else { None },
+            "source": {"kind": "ppsspp-debugger-start-break+bridge-validation", "native_entry_halt": "PPSSPPHeadless --debugger startBreak"},
+            "real_time_clock": {
+                "mode": "fixed",
+                "value": "2020-03-04T00:00:00Z",
+                "base_seconds": seconds,
+                "setting": "PPSSPP debugger replay.time.set (RtcSetBaseTime)",
+                "reason": "controlled launches pin the guest RTC base so cold starts are repeatable; ordinary launches use host time"
+            }
+        }))
     }
 
     pub fn backend_terminal(&self) -> bool {
@@ -392,6 +448,7 @@ impl<T: WsTransport> PpssppBridge<T> {
         let id = req.id;
         if !OBSERVATION_METHODS.contains(&req.method.as_str()) {
             self.boundary_seq += 1;
+            self.initial_entry_active = false;
         }
         let result = match req.method.as_str() {
             "hello" => self.hello(),

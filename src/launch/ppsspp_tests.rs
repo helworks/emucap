@@ -97,7 +97,24 @@ fn launch_for<'a>(binary: &'a Path, bridge: &'a Path, log: &'a Path) -> Launch<'
         session_token: Some("token"),
         runtime: None,
         display: false,
+        start_frozen: false,
     }
+}
+
+#[test]
+fn bridge_spec_requests_the_controlled_start_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("PPSSPPHeadless");
+    let bridge = dir.path().join("bridge");
+    let log = dir.path().join("ppsspp.log");
+    let mut l = launch_for(&binary, &bridge, &log);
+    let ordinary = bridge_spec(&l, 48900, "native-debug-token");
+    assert!(!ordinary.env.iter().any(|(key, _)| key == "EMUCAP_PPSSPP_START_FROZEN"));
+    l.start_frozen = true;
+    let controlled = bridge_spec(&l, 48900, "native-debug-token");
+    assert!(controlled
+        .env
+        .contains(&("EMUCAP_PPSSPP_START_FROZEN".to_string(), "1".to_string())));
 }
 
 #[test]
