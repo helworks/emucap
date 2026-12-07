@@ -107,6 +107,14 @@ mode, a yielded RSP that keeps running and delivers its SET_INTR interrupts (rsp
 RDP interrupts only on SYNC_FULL, interrupt checks that respect EXL/IE (libdragon's nested
 COP1-unusable exception inside interrupt handlers), and bounded PI/RDRAM register reads.
 
+Patch 0029 also preserves `Cause.ExcCode` when an interrupt line becomes pending.
+The interrupt check and timer path set the Interrupt exception code only when
+the CPU actually takes the interrupt. Clearing it while IE is disabled or EXL/ERL
+is active can hide libdragon's nested COP1 exception from its lazy FPU handler.
+`python3 tests/test-interrupt-cause.py path/to/src/device/r4300/interrupt.c`
+compiles the actual core helpers with AddressSanitizer and UndefinedBehaviorSanitizer
+and checks masked, queued, stale and taken interrupt cases.
+
 Savestates carry the RSP as well (core patch 0028 plus `patches/cxd4/0001-export-rsp-state.patch`,
 digest `M64P_CXD4_PATCHSET_SHA256`). libdragon's rspq microcode yields without halting and resumes
 from the cxd4 interpreter's registers, which upstream savestates do not hold, and loads cleared

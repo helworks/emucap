@@ -96,6 +96,7 @@ PATCHES=(
   "$HERE/patches/0026-controlled-start-mempak-seed.patch"
   "$HERE/patches/0027-bound-pi-rdram-register-access.patch"
   "$HERE/patches/0028-save-rsp-plugin-state.patch"
+  "$HERE/patches/0029-preserve-exception-while-irq-pending.patch"
 )
 if command -v shasum >/dev/null 2>&1; then
   ACTUAL_PATCHSET_SHA256="$(for source_patch in "${PATCHES[@]}"; do cat "$source_patch"; done | shasum -a 256 | awk '{print $1}')"

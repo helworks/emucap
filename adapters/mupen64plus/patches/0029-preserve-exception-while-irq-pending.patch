@@ -1,0 +1,31 @@
+--- a/src/device/r4300/interrupt.c
++++ b/src/device/r4300/interrupt.c
+@@ -332,7 +332,8 @@
+     int* cp0_cycle_count = r4300_cp0_cycle_count(&r4300->cp0);
+ 
+     if (set_cause) {
+-        cp0_regs[CP0_CAUSE_REG] = (cp0_regs[CP0_CAUSE_REG] | cause_ip) & ~CP0_CAUSE_EXCCODE_MASK;
++        /* Pending IRQ lines must not overwrite an exception being serviced. */
++        cp0_regs[CP0_CAUSE_REG] |= cause_ip;
+     }
+     else {
+         cp0_regs[CP0_CAUSE_REG] &= ~cause_ip;
+@@ -372,7 +373,8 @@
+ void raise_maskable_interrupt(struct r4300_core* r4300, uint32_t cause_ip)
+ {
+     uint32_t* cp0_regs = r4300_cp0_regs(&r4300->cp0);
+-    cp0_regs[CP0_CAUSE_REG] = (cp0_regs[CP0_CAUSE_REG] | cause_ip) & ~CP0_CAUSE_EXCCODE_MASK;
++    /* Assert the line even while masked, preserving the last exception identity. */
++    cp0_regs[CP0_CAUSE_REG] |= cause_ip;
+ 
+     if (!(cp0_regs[CP0_STATUS_REG] & cp0_regs[CP0_CAUSE_REG] & UINT32_C(0xff00))) {
+         return;
+@@ -382,6 +384,8 @@
+         return;
+     }
+ 
++    /* ExcCode changes to Interrupt only when the CPU actually takes it. */
++    cp0_regs[CP0_CAUSE_REG] &= ~CP0_CAUSE_EXCCODE_MASK;
+     exception_general(r4300);
+ }
+ 
