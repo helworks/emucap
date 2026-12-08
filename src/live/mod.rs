@@ -32,6 +32,7 @@ mod snapshot_store;
 pub mod task_entry;
 pub mod tcp;
 pub mod temporal;
+pub mod timeline;
 pub mod tools;
 mod tools_state;
 
