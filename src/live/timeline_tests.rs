@@ -20,6 +20,10 @@ struct FakeMachine {
     perturb_after_load: Option<u64>,
     perturb_pc: bool,
     steps_since_load: Option<u64>,
+    /// Make the next load_state fail with this adapter error kind and message. The guest still
+    /// takes the file's state, as a restart-based adapter that replayed the checkpoint and
+    /// rejected the result keeps the replayed guest frozen at that frame.
+    load_error: Option<(&'static str, &'static str)>,
 }
 
 impl FakeMachine {
@@ -66,6 +70,7 @@ impl FakeMachine {
             perturb_after_load: None,
             perturb_pc: false,
             steps_since_load: None,
+            load_error: None,
         }
     }
 
@@ -192,6 +197,12 @@ impl EmulatorLink for FakeMachine {
                 self.ram = serde_json::from_value(saved["ram"].clone()).unwrap();
                 self.pc = saved["pc"].as_u64().unwrap();
                 self.steps_since_load = Some(0);
+                if let Some((kind, message)) = self.load_error.take() {
+                    return Err(LinkError::Emulator {
+                        kind: kind.into(),
+                        message: message.into(),
+                    });
+                }
                 Ok(
                     json!({"status": "completed", "state": "frozen", "frame_counter_continuous": true}),
                 )
@@ -488,6 +499,54 @@ fn a_checkpoint_that_loads_into_a_different_state_is_reported_at_the_loaded_fram
     assert_eq!(reply["evidence"], json!("full_digest"));
     assert_eq!(reply["registers_differ"], json!(true));
     assert_eq!(reply["memory_differs"], json!(false));
+}
+
+#[test]
+fn an_adapter_replay_divergence_on_load_is_a_divergence_at_the_checkpoint_and_the_session_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut machine = FakeMachine::new();
+    let mut timeline = record_long(&mut machine, &dir.path().join("t"), 10, &[25]);
+    let clean = timeline.seek(&mut machine, 22).unwrap();
+    machine.load_error = Some((
+        ADAPTER_REPLAY_DIVERGED,
+        "replay diverged at frame 20: guest digest 02, the saved state records 01",
+    ));
+    let reply = timeline.seek(&mut machine, 22).unwrap();
+    assert_eq!(reply["status"], json!("failed"));
+    assert_eq!(reply["error"], json!("timeline_divergence"));
+    assert_eq!(reply["diverged_at_frame"], json!(20));
+    assert_eq!(reply["checkpoint_used"], json!(20));
+    assert_eq!(reply["evidence"], json!("adapter_replay_digest"));
+    assert_eq!(reply["state"], json!("frozen"));
+    assert_eq!(reply["load"]["error"]["kind"], json!(ADAPTER_REPLAY_DIVERGED));
+    assert!(reply["load"]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("replay diverged at frame 20"));
+    assert_eq!(timeline.cursor_frame(), None);
+    let after = timeline.seek(&mut machine, 22).unwrap();
+    assert_eq!(after["status"], json!("completed"));
+    assert_eq!(after["digest"], clean["digest"]);
+}
+
+#[test]
+fn a_failed_checkpoint_load_names_the_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut machine = FakeMachine::new();
+    let mut timeline = record_long(&mut machine, &dir.path().join("t"), 10, &[25]);
+    machine.load_error = Some(("bad_params", "the state file is not a savestate"));
+    let error = timeline.seek(&mut machine, 22).unwrap_err();
+    match error {
+        LinkError::Emulator { kind, message } => {
+            assert_eq!(kind, "timeline_load_failed");
+            assert!(message.contains("frame 20 checkpoint"), "{message}");
+            assert!(message.contains("bad_params"), "{message}");
+            assert!(message.contains("the state file is not a savestate"), "{message}");
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+    assert_eq!(timeline.cursor_frame(), None);
+    assert_eq!(timeline.seek(&mut machine, 22).unwrap()["status"], json!("completed"));
 }
 
 #[test]

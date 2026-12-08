@@ -51,6 +51,9 @@ pub const REQUIRED_METHODS: &[&str] = &[
     "read_memory_batch",
 ];
 pub const MOVIE_FILE: &str = "movie.txt";
+/// Adapter error kind of a restart-based load_state whose replay reached the saved frame in a
+/// state that differs from the saved one. The adapter keeps the replayed guest frozen there.
+pub const ADAPTER_REPLAY_DIVERGED: &str = "state_replay_diverged";
 pub const FRAME_NUMBERING: &str =
     "frames advanced through the timeline since timeline_start (counted by emucap, not by the emulator)";
 pub const DIGEST_SCOPE: &str = "sha256 over get_state.state of every status.cpu_targets entry (canonical JSON) and every byte of every status.memory_batch_capability window";
@@ -738,7 +741,32 @@ impl Timeline {
         let started = std::time::Instant::now();
         self.cursor = None;
         let path = checkpoint.path.to_string_lossy().into_owned();
-        let load_reply = json_of(tools::load_state(link, &path)?);
+        let load_reply = match tools::load_state(link, &path) {
+            Ok(output) => json_of(output),
+            Err(LinkError::Emulator { kind, message }) if kind == ADAPTER_REPLAY_DIVERGED => {
+                // A restart-based adapter replayed the checkpoint to its frame and found the guest
+                // differs from the saved state there. It keeps the replayed guest frozen at that
+                // frame; confirm that before saying so.
+                require_frozen(link, "after the adapter rejected the checkpoint load")?;
+                let load = json!({"status": "failed", "error": {"kind": kind, "message": message}});
+                return Ok(divergence(
+                    loaded,
+                    loaded,
+                    "adapter_replay_digest",
+                    json!({}),
+                    &load,
+                ));
+            }
+            Err(LinkError::Emulator { kind, message }) => {
+                return Err(bad(
+                    "timeline_load_failed",
+                    format!(
+                        "load_state of the frame {loaded} checkpoint failed ({kind}): {message}; the timeline position is unknown"
+                    ),
+                ))
+            }
+            Err(other) => return Err(other),
+        };
         if load_reply.get("status").and_then(Value::as_str) == Some("failed") {
             return Err(bad(
                 "timeline_load_failed",
