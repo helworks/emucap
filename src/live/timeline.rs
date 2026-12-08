@@ -146,27 +146,69 @@ pub fn missing_methods(link: &dyn EmulatorLink) -> Vec<&'static str> {
         .collect()
 }
 
+/// Status constraint naming why the timeline is not advertised. Server-composite exceptions use
+/// the same key for adapters blocked by qualification.
+pub const UNAVAILABLE_REASON_KEY: &str = "execution.timeline-seek.unavailable_reason";
+
+/// What the timeline composes from, as seen in one adapter's advertisement.
+#[derive(Debug, Clone, Copy)]
+pub struct Prerequisites<'a> {
+    /// `REQUIRED_METHODS` the adapter does not advertise.
+    pub missing_methods: &'a [&'a str],
+    pub memory_batch_capability: bool,
+    /// Whether `step` admits frame units.
+    pub frame_step: bool,
+    /// Whether the profile requires instruction snapshot keys for save/load.
+    pub instruction_snapshot_keys: bool,
+}
+
+/// Why the timeline cannot be composed on this adapter, naming every missing prerequisite, or
+/// `None` when all are present.
+pub fn unavailable_reason(prerequisites: &Prerequisites<'_>) -> Option<String> {
+    let mut missing = Vec::new();
+    if !prerequisites.missing_methods.is_empty() {
+        missing.push(format!(
+            "adapter methods {:?}",
+            prerequisites.missing_methods
+        ));
+    }
+    if !prerequisites.memory_batch_capability {
+        missing.push(
+            "an advertised memory_batch_capability (the full-memory state digest reads every byte of its windows)"
+                .to_string(),
+        );
+    }
+    if !prerequisites.frame_step {
+        missing.push("frame units for step".to_string());
+    }
+    let mut reason = if missing.is_empty() {
+        String::new()
+    } else {
+        format!("the adapter does not provide {}", missing.join(", "))
+    };
+    if prerequisites.instruction_snapshot_keys {
+        if !reason.is_empty() {
+            reason.push_str("; ");
+        }
+        reason.push_str(
+            "timeline checkpoints use plain save_state and this profile requires instruction snapshot keys",
+        );
+    }
+    (!reason.is_empty()).then(|| format!("timeline is unavailable: {reason}"))
+}
+
 fn require_capable(link: &dyn EmulatorLink) -> Result<(), LinkError> {
     let missing = missing_methods(link);
-    if !missing.is_empty() {
-        return Err(bad(
-            "unsupported",
-            format!("timeline requires adapter methods {missing:?}"),
-        ));
+    let reason = unavailable_reason(&Prerequisites {
+        missing_methods: &missing,
+        memory_batch_capability: link.capabilities().features.memory_batch.is_some(),
+        frame_step: true,
+        instruction_snapshot_keys: crate::live::snapshot::supported(link),
+    });
+    match reason {
+        Some(reason) => Err(bad("unsupported", reason)),
+        None => Ok(()),
     }
-    if link.capabilities().features.memory_batch.is_none() {
-        return Err(bad(
-            "unsupported",
-            "timeline requires an advertised memory_batch capability for its state digest",
-        ));
-    }
-    if crate::live::snapshot::supported(link) {
-        return Err(bad(
-            "unsupported",
-            "timeline checkpoints use plain save_state; this profile requires instruction snapshot keys",
-        ));
-    }
-    Ok(())
 }
 
 /// The adapter's current execution state and frame counter, from one `status` call.

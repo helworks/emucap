@@ -2026,6 +2026,71 @@ fn timeline_is_absent_without_load_state_or_full_memory_reads() {
     assert!(!has_method(&value, "timeline_start"));
 }
 
+const TIMELINE_UNAVAILABLE: &str = "execution.timeline-seek.unavailable_reason";
+
+#[test]
+fn timeline_without_batch_reads_names_the_missing_prerequisites() {
+    // Vita3K today: every other dependency, no read_memory_batch and no batch capability.
+    let identity = EmulatorIdentity {
+        adapter: Some("contract-test".into()),
+        system: Some("test".into()),
+        ..Default::default()
+    };
+    let methods: Vec<String> = TIMELINE_DEPS
+        .iter()
+        .filter(|m| **m != "read_memory_batch")
+        .map(|m| m.to_string())
+        .collect();
+    let hello = serde_json::json!({"contracts": emucap::contracts::advertisement_value(&[])});
+    let mut value = serde_json::json!({"connected": true});
+    enrich_status_value(&mut value, &methods, &[], None);
+    enrich_contract_status(
+        &mut value,
+        &identity,
+        &emucap::contracts::advertisement_from_hello(&hello),
+    );
+    assert_eq!(value["contracts"]["state"], "validated");
+    for method in emucap::live::timeline::METHODS {
+        assert!(!has_method(&value, method), "{method} advertised");
+    }
+    let reason = value["contracts"]["constraints"][TIMELINE_UNAVAILABLE]
+        .as_str()
+        .expect("unavailable_reason is published");
+    assert!(reason.contains("read_memory_batch"), "{reason}");
+    assert!(reason.contains("memory_batch_capability"), "{reason}");
+    assert!(!reason.contains("load_state"), "{reason}");
+    assert_eq!(
+        unavailable_operation_reason(&value, "timeline_start"),
+        Some(reason)
+    );
+    assert_eq!(unavailable_operation_reason(&value, "read_memory"), None);
+}
+
+#[test]
+fn timeline_unavailable_reason_names_each_missing_method() {
+    let without: Vec<&str> = TIMELINE_DEPS
+        .iter()
+        .copied()
+        .filter(|m| *m != "load_state" && *m != "set_input")
+        .collect();
+    let value = timeline_status("contract-test", "test", &[], &without);
+    let reason = value["contracts"]["constraints"][TIMELINE_UNAVAILABLE]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains("set_input") && reason.contains("load_state"), "{reason}");
+    assert!(!reason.contains("memory_batch_capability"), "{reason}");
+}
+
+#[test]
+fn admitted_timeline_publishes_no_unavailable_reason() {
+    let value = timeline_status("contract-test", "test", &[], TIMELINE_DEPS);
+    assert!(has_method(&value, "timeline_start"));
+    assert!(value["contracts"]["constraints"]
+        .get(TIMELINE_UNAVAILABLE)
+        .is_none());
+    assert_eq!(unavailable_operation_reason(&value, "timeline_start"), None);
+}
+
 #[test]
 fn timeline_blocked_adapters_report_the_server_exception_and_its_reason() {
     let mut methods = TIMELINE_DEPS.to_vec();

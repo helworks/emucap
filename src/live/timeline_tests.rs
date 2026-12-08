@@ -296,6 +296,45 @@ fn start_rejects_an_adapter_without_the_composed_methods() {
 }
 
 #[test]
+fn start_without_batch_reads_names_every_missing_prerequisite() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut machine = FakeMachine::new();
+    machine.caps.methods.retain(|m| m != "read_memory_batch");
+    machine.caps.features.memory_batch = None;
+    let error = Timeline::start(&mut machine, dir.path().join("t"), None).unwrap_err();
+    let LinkError::Emulator { kind, message } = error else {
+        panic!("unexpected error")
+    };
+    assert_eq!(kind, "unsupported");
+    assert!(message.contains("read_memory_batch"), "{message}");
+    assert!(message.contains("memory_batch_capability"), "{message}");
+    assert_eq!(machine.calls, Vec::<String>::new());
+}
+
+#[test]
+fn unavailable_reason_is_none_only_when_every_prerequisite_is_present() {
+    let all = Prerequisites {
+        missing_methods: &[],
+        memory_batch_capability: true,
+        frame_step: true,
+        instruction_snapshot_keys: false,
+    };
+    assert_eq!(unavailable_reason(&all), None);
+    let no_frames = unavailable_reason(&Prerequisites {
+        frame_step: false,
+        ..all
+    })
+    .unwrap();
+    assert!(no_frames.contains("frame units"), "{no_frames}");
+    let snapshot = unavailable_reason(&Prerequisites {
+        instruction_snapshot_keys: true,
+        ..all
+    })
+    .unwrap();
+    assert!(snapshot.contains("instruction snapshot keys"), "{snapshot}");
+}
+
+#[test]
 fn advance_saves_a_checkpoint_at_every_interval_and_writes_the_shared_movie_grammar() {
     let dir = tempfile::tempdir().unwrap();
     let mut machine = FakeMachine::new();

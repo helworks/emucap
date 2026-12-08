@@ -64,7 +64,7 @@ use crate::regression::{
 };
 use crate::status::{
     apply_capability_revision, content_identity_for_rom_info, make_bootstrap_value,
-    normalize_rom_sha1, observe_control_state,
+    normalize_rom_sha1, observe_control_state, unavailable_operation_reason,
 };
 use crate::stop::make_stop;
 
@@ -216,10 +216,13 @@ impl Emucap {
             }));
         }
         if !advertised {
+            let reason = unavailable_operation_reason(status, operation)
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default();
             return Err(link_error_result(LinkError::Emulator {
                 kind: "unsupported".into(),
                 message: format!(
-                    "{operation} is not available in capability revision {current_revision}; call {surface}(operation=describe)"
+                    "{operation} is not available in capability revision {current_revision}{reason}; call {surface}(operation=describe)"
                 ),
             }));
         }

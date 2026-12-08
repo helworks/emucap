@@ -304,6 +304,21 @@ pub(crate) fn enrich_contract_status(
     }
 }
 
+/// Why a routed operation is absent from this status, when status names a reason for it (today:
+/// the timeline operations, from `execution.timeline-seek.unavailable_reason`).
+pub(crate) fn unavailable_operation_reason<'a>(
+    status: &'a serde_json::Value,
+    operation: &str,
+) -> Option<&'a str> {
+    if !timeline::METHODS.contains(&operation) {
+        return None;
+    }
+    status
+        .pointer("/contracts/constraints")
+        .and_then(|constraints| constraints.get(timeline::UNAVAILABLE_REASON_KEY))
+        .and_then(serde_json::Value::as_str)
+}
+
 /// Timeline is composed by this server from frame step, save/load, input and full-state reads.
 /// Scoped server-composite exceptions keep it unadvertised on adapters blocked earlier, and are
 /// reported as active exceptions with their reason. Returns whether the methods are advertised.
@@ -338,16 +353,29 @@ fn timeline_composable(
                 .is_some_and(|units| units.iter().any(|unit| unit == "frames"))
         })
         .unwrap_or(true);
-    let ready = frame_step_available
-        && timeline::REQUIRED_METHODS
-            .iter()
-            .all(|required| raw_methods.iter().any(|method| method == required))
-        && v.get("memory_batch_capability")
-            .is_some_and(|value| !value.is_null())
-        && !identity
+    let missing_methods: Vec<&str> = timeline::REQUIRED_METHODS
+        .iter()
+        .copied()
+        .filter(|required| !raw_methods.iter().any(|method| method == required))
+        .collect();
+    let unavailable = timeline::unavailable_reason(&timeline::Prerequisites {
+        missing_methods: &missing_methods,
+        memory_batch_capability: v
+            .get("memory_batch_capability")
+            .is_some_and(|value| !value.is_null()),
+        frame_step: frame_step_available,
+        instruction_snapshot_keys: identity
             .host_features
             .iter()
-            .any(|feature| feature == emucap::bundle::snapshot::CAPABILITY);
+            .any(|feature| feature == emucap::bundle::snapshot::CAPABILITY),
+    });
+    let ready = unavailable.is_none();
+    if let Some(reason) = unavailable {
+        contracts.constraints.insert(
+            timeline::UNAVAILABLE_REASON_KEY.into(),
+            serde_json::json!(reason),
+        );
+    }
     if ready {
         for (key, value) in [
             (
