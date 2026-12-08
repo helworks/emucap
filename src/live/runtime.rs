@@ -96,6 +96,15 @@ pub enum ProcessState {
     Unknown,
 }
 
+/// Outcome of a conditional link-record update.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkUpdate<T> {
+    /// Write (and sync) this record.
+    Write(T),
+    /// The stored record already holds every durable fact; leave the file untouched.
+    Unchanged(T),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LeaseRecord {
     /// Stable, one-way key for the control session. The raw runtime session id is never persisted.
@@ -386,6 +395,19 @@ impl RuntimeStore {
         T: Serialize + DeserializeOwned,
         F: FnOnce(Option<T>) -> io::Result<T>,
     {
+        self.update_link_json_if(port, launch_id, |current| {
+            update(current).map(LinkUpdate::Write)
+        })
+    }
+
+    /// Like `update_link_json`, but the update may decide, under the same writer lock, that the
+    /// stored record already holds everything durable and leave the file untouched. Every write
+    /// that does happen is still synced (file and directory) before the lock is released.
+    pub fn update_link_json_if<T, F>(&self, port: u16, launch_id: &str, update: F) -> io::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce(Option<T>) -> io::Result<LinkUpdate<T>>,
+    {
         validate_launch_id(launch_id)?;
         let generation = self.generation_dir(port, launch_id);
         self.create_managed_dir(&generation)?;
@@ -394,9 +416,13 @@ impl RuntimeStore {
         lock_with_deadline(&lock, std::time::Duration::from_millis(250))?;
         let result = (|| {
             let current = read_json_if_exists(&self.link_path(port, launch_id))?;
-            let next = update(current)?;
-            write_atomic_json(&self.link_path(port, launch_id), &next)?;
-            Ok(next)
+            match update(current)? {
+                LinkUpdate::Write(next) => {
+                    write_atomic_json(&self.link_path(port, launch_id), &next)?;
+                    Ok(next)
+                }
+                LinkUpdate::Unchanged(stored) => Ok(stored),
+            }
         })();
         let _ = fs2::FileExt::unlock(&lock);
         result
@@ -415,6 +441,22 @@ impl RuntimeStore {
         T: Serialize + DeserializeOwned,
         F: FnOnce(Option<T>) -> io::Result<T>,
     {
+        self.update_current_link_json_if(port, expected_launch_id, |current| {
+            update(current).map(LinkUpdate::Write)
+        })
+    }
+
+    /// `update_current_link_json` whose update may leave an already-durable record untouched.
+    pub fn update_current_link_json_if<T, F>(
+        &self,
+        port: u16,
+        expected_launch_id: &str,
+        update: F,
+    ) -> io::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce(Option<T>) -> io::Result<LinkUpdate<T>>,
+    {
         validate_launch_id(expected_launch_id)?;
         let current_lock = self.session_dir(port).join(".current.lock");
         let lock = open_private_lock(&current_lock)?;
@@ -432,7 +474,7 @@ impl RuntimeStore {
                     "runtime current generation changed before lease acquisition",
                 ));
             }
-            self.update_link_json(port, expected_launch_id, update)
+            self.update_link_json_if(port, expected_launch_id, update)
         })();
         let _ = fs2::FileExt::unlock(&lock);
         result

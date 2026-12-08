@@ -39,6 +39,9 @@ pub struct ObservedLink<L> {
     adapter_failure: Option<Value>,
     termination: Option<TerminationRecord>,
     runtime_diagnostics: Vec<RuntimeDiagnostic>,
+    /// Latest successful response seen by this process for a bound generation. `link.json` is
+    /// rewritten only when a durable fact changes, so its response time can be older.
+    last_response: Option<(String, u64)>,
     snapshot: ContinuitySnapshot,
 }
 
@@ -65,6 +68,7 @@ impl<L: EmulatorLink> ObservedLink<L> {
             adapter_failure: None,
             termination: None,
             runtime_diagnostics: Vec::new(),
+            last_response: None,
             snapshot: ContinuitySnapshot::default(),
         };
         observed.refresh_runtime();
@@ -214,10 +218,17 @@ impl<L: EmulatorLink> ObservedLink<L> {
                 last_response_unix_ms: None,
                 consecutive_timeouts: 0,
             },
-            |record| TransportContinuity {
-                state: record.transport_state,
-                last_response_unix_ms: record.last_response_unix_ms,
-                consecutive_timeouts: record.consecutive_timeouts,
+            |record| {
+                let seen_here = self
+                    .last_response
+                    .as_ref()
+                    .filter(|(launch_id, _)| current_bound && *launch_id == record.launch_id)
+                    .map(|(_, at)| *at);
+                TransportContinuity {
+                    state: record.transport_state,
+                    last_response_unix_ms: record.last_response_unix_ms.max(seen_here),
+                    consecutive_timeouts: record.consecutive_timeouts,
+                }
             },
         );
         let process = current_bound
@@ -326,11 +337,8 @@ impl<L: EmulatorLink> ObservedLink<L> {
     }
 
     fn claim_lease(&mut self) -> io::Result<LeaseView> {
-        self.refresh_runtime();
-        self.require_runtime_lookup()?;
-        if self.runtime_binding.state != RuntimeBindingState::Bound {
-            return Ok(LeaseView::unknown());
-        }
+        // claim_lease_for refreshes the runtime, requires the lookup and returns unknown for an
+        // unbound runtime itself; refreshing here as well only read the same files twice.
         self.claim_lease_for(None)
     }
 
@@ -525,13 +533,15 @@ impl<L: EmulatorLink> ObservedLink<L> {
         let method = method.to_string();
         let result = result.clone();
         let record_launch_id = launch_id.clone();
+        let now = super::runtime::now_unix_ms();
+        self.last_response = Some((launch_id.clone(), now));
         if let Ok(updated) =
             self.store
-                .update_link_json::<LinkRecord, _>(port, &launch_id, move |record| {
-                    let mut record = record
-                        .filter(|record| record.launch_id == record_launch_id)
+                .update_link_json_if::<LinkRecord, _>(port, &launch_id, move |stored| {
+                    let stored = stored.filter(|record| record.launch_id == record_launch_id);
+                    let mut record = stored
+                        .clone()
                         .unwrap_or_else(|| LinkRecord::new(record_launch_id.clone()));
-                    let now = super::runtime::now_unix_ms();
                     record.last_identity = Some(identity);
                     record.last_response_unix_ms = Some(now);
                     record.last_method = Some(method.clone());
@@ -547,7 +557,18 @@ impl<L: EmulatorLink> ObservedLink<L> {
                         }
                     }
                     record.updated_at_unix_ms = now;
-                    Ok(record.bounded())
+                    let record = record.bounded();
+                    // A response that changes no durable fact (same identity, still connected,
+                    // no failure recovered, same last status) only advances the response time
+                    // and method. Those are display-only; skipping the synced rewrite keeps a
+                    // file+directory fsync pair off every adapter call. This process still
+                    // reports the time through `last_response`.
+                    Ok(match stored {
+                        Some(stored) if stored.same_durable_facts(&record) => {
+                            super::runtime::LinkUpdate::Unchanged(stored)
+                        }
+                        _ => super::runtime::LinkUpdate::Write(record),
+                    })
                 })
         {
             self.record = Some(updated);
@@ -683,7 +704,7 @@ pub(crate) fn claim_generation_lease(
 ) -> io::Result<LinkRecord> {
     let record_launch_id = launch_id.to_string();
     let compatibility_store = store.clone();
-    store.update_current_link_json::<LinkRecord, _>(port, launch_id, move |record| {
+    store.update_current_link_json_if::<LinkRecord, _>(port, launch_id, move |record| {
         if record
             .as_ref()
             .is_some_and(|r| r.temporal_operation.is_some() && r.launch_id != record_launch_id)
@@ -693,9 +714,21 @@ pub(crate) fn claim_generation_lease(
                 "temporal marker belongs to a mismatched runtime record",
             ));
         }
-        let mut record = record
-            .filter(|record| record.launch_id == record_launch_id)
-            .unwrap_or_else(|| LinkRecord::new(record_launch_id.clone()));
+        let stored = record.filter(|record| record.launch_id == record_launch_id);
+        // Re-claiming a lease this holder already owns changes no ownership fact: the durable
+        // record stays as written at acquisition (refreshed_at is informational and read by no
+        // decision), so no synced rewrite is needed for every adapter call.
+        if compatibility_token.is_none()
+            && stored
+                .as_ref()
+                .and_then(|stored| stored.lease.as_ref())
+                .is_some_and(|lease| lease.holder == holder)
+        {
+            return Ok(super::runtime::LinkUpdate::Unchanged(
+                stored.expect("checked above"),
+            ));
+        }
+        let mut record = stored.unwrap_or_else(|| LinkRecord::new(record_launch_id.clone()));
         let now = super::runtime::now_unix_ms();
         match record.lease.as_mut() {
             Some(lease) if lease.holder == holder => {
@@ -736,7 +769,7 @@ pub(crate) fn claim_generation_lease(
         if let Some(token) = compatibility_token.as_deref() {
             compatibility_store.write_compatibility_token(port, token)?;
         }
-        Ok(record.bounded())
+        Ok(super::runtime::LinkUpdate::Write(record.bounded()))
     })
 }
 

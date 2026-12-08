@@ -160,6 +160,89 @@ fn timeout_preserves_last_good_and_success_recovers_failure() {
 }
 
 #[test]
+fn repeated_responses_without_a_durable_change_leave_the_synced_record_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(tmp.path().join("sessions"));
+    let current = current(&store, 47821);
+    let frozen = serde_json::json!({"state": "frozen", "pc": 4660});
+    let mut inner = SequenceLink::new(
+        47821,
+        &current.launch_id,
+        [
+            Outcome::Ok(frozen.clone()),
+            Outcome::Ok(serde_json::json!({"reads": []})),
+            Outcome::Ok(serde_json::json!({"status": "completed"})),
+            Outcome::Ok(serde_json::json!({"reads": []})),
+            Outcome::Ok(frozen),
+            Outcome::Ok(serde_json::json!({"state": "running", "pc": 4662})),
+        ],
+    );
+    // Identity fields that link.json never stores must not make every response look changed.
+    inner.caps.identity.cpu_targets = vec![crate::debug_selection::CpuTarget {
+        id: "main".into(),
+        aliases: vec![],
+        default: true,
+        disassembly_modes: vec![],
+    }];
+    let mut link = ObservedLink::with_store(inner, store.clone());
+    let path = store.link_path(47821, &current.launch_id);
+
+    link.call("status", serde_json::json!({})).unwrap();
+    let written = std::fs::read(&path).unwrap();
+    let first = link.continuity().transport.last_response_unix_ms.unwrap();
+    assert_eq!(link.continuity().lease.state, LeaseState::Held);
+
+    // A read, a mutation under the already-held lease, another read and an identical status:
+    // no ownership, identity, transport, failure or status fact changes, so no rewrite.
+    link.call("read_memory_batch", serde_json::json!({})).unwrap();
+    link.call("set_input", serde_json::json!({})).unwrap();
+    link.call("read_memory_batch", serde_json::json!({})).unwrap();
+    link.call("status", serde_json::json!({})).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), written);
+    let continuity = link.continuity();
+    assert_eq!(continuity.lease.state, LeaseState::Held);
+    assert_eq!(continuity.transport.state, TransportState::Connected);
+    assert!(continuity.transport.last_response_unix_ms.unwrap() >= first);
+
+    // A changed status is a durable fact and is written.
+    link.call("status", serde_json::json!({})).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), written);
+    let persisted: LinkRecord = store
+        .read_link_json(47821, &current.launch_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.last_status.unwrap()["pc"], 4662);
+    assert_eq!(persisted.last_method.as_deref(), Some("status"));
+    assert_eq!(link.continuity().execution.state, ExecutionState::Running);
+}
+
+#[test]
+fn durable_facts_ignore_only_response_and_refresh_bookkeeping() {
+    let mut a = LinkRecord::new("launch-a".into());
+    a.lease = Some(LeaseRecord {
+        control_session_key: None,
+        holder: capture_process(std::process::id()),
+        acquired_at_unix_ms: 1,
+        refreshed_at_unix_ms: 1,
+    });
+    let mut b = a.clone();
+    b.last_response_unix_ms = Some(9);
+    b.last_method = Some("read_memory_batch".into());
+    b.updated_at_unix_ms = 9;
+    b.lease.as_mut().unwrap().refreshed_at_unix_ms = 9;
+    assert!(a.same_durable_facts(&b));
+    let mut c = b.clone();
+    c.lease.as_mut().unwrap().acquired_at_unix_ms = 9;
+    assert!(!a.same_durable_facts(&c));
+    let mut d = b.clone();
+    d.transport_state = TransportState::Connected;
+    assert!(!a.same_durable_facts(&d));
+    let mut e = b;
+    e.last_status = Some(serde_json::json!({"state": "frozen"}));
+    assert!(!a.same_durable_facts(&e));
+}
+
+#[test]
 fn live_identity_mismatch_never_overwrites_the_current_capsule() {
     let tmp = tempfile::tempdir().unwrap();
     let store = RuntimeStore::new(tmp.path().join("sessions"));

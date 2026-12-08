@@ -216,6 +216,28 @@ impl LinkRecord {
         }
     }
 
+    /// Whether `other` differs from this record only in display-only bookkeeping: the last
+    /// response time and method, the record's own update time, and the lease refresh time.
+    /// Every ownership, temporal, identity, transport, failure and status fact must match.
+    /// Records are compared as they serialize to `link.json`, so fields that are never persisted
+    /// (for example the identity's `cpu_targets`) cannot force a rewrite.
+    pub(crate) fn same_durable_facts(&self, other: &Self) -> bool {
+        fn durable(record: &LinkRecord) -> Option<Value> {
+            let mut record = record.clone();
+            record.last_response_unix_ms = None;
+            record.last_method = None;
+            record.updated_at_unix_ms = 0;
+            if let Some(lease) = record.lease.as_mut() {
+                lease.refreshed_at_unix_ms = 0;
+            }
+            serde_json::to_value(record).ok()
+        }
+        match (durable(self), durable(other)) {
+            (Some(stored), Some(next)) => stored == next,
+            _ => false,
+        }
+    }
+
     pub(crate) fn bounded(mut self) -> Self {
         if let Some(identity) = self.last_identity.as_mut() {
             // Reclaim capability is transport auth, never diagnostic evidence.
