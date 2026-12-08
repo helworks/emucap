@@ -122,7 +122,9 @@ class AndroidPauseDriver:
         return {"lines": len(lines), "frame_markers": len(frames), "last_frame_marker": frames[-1] if frames else None}
 
     def launch(self, scene=None):
-        args = ["shell", "am", "start", "-W", "-n", "%s/%s" % (PKG, ACTIVITY)]
+        # -S: force-stop the Demo Disc first, so a still-running instance is never reused (it would
+        # ignore the startup-scene extra and turn a "boot" observation into a mid-game one)
+        args = ["shell", "am", "start", "-S", "-W", "-n", "%s/%s" % (PKG, ACTIVITY)]
         if scene:
             args += ["--es", "helengine.startup_scene", scene]
         self.adb.run(*args, timeout=120)
@@ -156,6 +158,14 @@ class AndroidPauseDriver:
                 stop = self.rsp.send("?")
                 if stop[:1] not in (b"T", b"S"):
                     raise PauseError("attach: no stop reply: %r" % stop)
+                # ART raises SIGSEGV (implicit null checks), SIGQUIT, real-time signals etc. on its
+                # own; without this lldb-server stops the whole process on the first one after
+                # 'resume' and the game silently never runs.  Deliver every signal straight to the
+                # app except SIGTRAP(5), SIGKILL(9) and SIGSTOP(0x13), which pause relies on.
+                passed = ";".join("%x" % s for s in range(1, 65) if s not in (5, 9, 0x13))
+                r = self.rsp.send("QPassSignals:" + passed)
+                if r != b"OK":
+                    raise PauseError("attach: QPassSignals rejected: %r" % r)
                 self.state = "paused"  # attach stops all threads
                 self.last_stop = stop
                 return
