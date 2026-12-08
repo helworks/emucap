@@ -512,16 +512,44 @@ void apply_replay_inputs() {
 	}
 }
 
-void finish_replay() {
-	uint64_t digest = 0;
-	std::string error;
-	if (g_replay_next != g_replay.size() || !guest_digest(digest, error, "replay") || digest != g_replay_digest) {
-		std::fprintf(stderr, "emucap-xenia: replay diverged at frame %llu: digest %016llx, expected %016llx (%s)\n",
-			(unsigned long long)g_replay_frame, (unsigned long long)digest,
-			(unsigned long long)g_replay_digest, error.c_str());
+// The restarted guest reached the saved frame but is not the saved state. Answer the pending
+// load_state with an explicit error and keep the session: the guest stays frozen at that frame in
+// the replayed state (the replay of the saved input log), which later saves describe truthfully.
+void reject_replay(uint64_t digest, const std::string& error) {
+	const size_t unapplied = g_replay.size() - g_replay_next;
+	char text[512];
+	if (!error.empty()) {
+		std::snprintf(text, sizeof text,
+			"replay diverged at frame %llu: the replayed guest could not be digested (%s); the saved state records digest %016llx",
+			(unsigned long long)g_replay_frame, error.c_str(), (unsigned long long)g_replay_digest);
+	} else if (unapplied != 0) {
+		std::snprintf(text, sizeof text,
+			"replay diverged at frame %llu: %zu logged input events lie after the saved frame; guest digest %016llx, the saved state records %016llx",
+			(unsigned long long)g_replay_frame, unapplied, (unsigned long long)digest,
+			(unsigned long long)g_replay_digest);
+	} else {
+		std::snprintf(text, sizeof text,
+			"replay diverged at frame %llu: guest digest %016llx, the saved state records %016llx",
+			(unsigned long long)g_replay_frame, (unsigned long long)digest, (unsigned long long)g_replay_digest);
+	}
+	const std::string message = std::string(text) + "; the load is rejected and the guest stays frozen at frame "
+		+ std::to_string((unsigned long long)g_replay_frame) + " in the replayed state, not the saved one";
+	std::fprintf(stderr, "emucap-xenia: %s\n", message.c_str());
+	std::fflush(stderr);
+	if (!g_producer->reject_handoff("state_replay_diverged", message)) {
+		std::fprintf(stderr, "emucap-xenia: no pending load_state to reject\n");
 		std::fflush(stderr);
 		std::_Exit(70);
 	}
+}
+
+void finish_replay() {
+	uint64_t digest = 0;
+	std::string error;
+	const bool digested = guest_digest(digest, error, "replay");
+	if (!digested && error.empty()) error = "guest digest failed";
+	if (!digested || g_replay_next != g_replay.size() || digest != g_replay_digest)
+		reject_replay(digest, digested ? std::string() : error);
 	uint64_t held = 0;
 	const uint16_t buttons = g_pad_buttons.load();
 	for (size_t i = 0; i < sizeof(kButtons) / sizeof(kButtons[0]); i++)
