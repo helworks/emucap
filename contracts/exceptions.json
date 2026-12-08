@@ -1680,6 +1680,50 @@
       "constraints": {"input.ports.allowed": [0]},
       "public_behavior": {"invalid": "bad_params"},
       "verification": ["contract-test:xenia-producer-advertisement"]
+    },
+    {
+      "id": "mednafen.timeline.replay-blocked",
+      "feature": "execution.timeline-seek",
+      "kind": "capability_absent",
+      "targets": ["CORE.AVAIL.1", "TIMELINE.SEEK.EXACT.1"],
+      "scope": {"adapter": "mednafen", "systems": ["psx"]},
+      "activation": {"server_composite": "execution.timeline-seek"},
+      "constraints": {"execution.timeline-seek.unavailable_reason": "Replay is blocked on PS1: with OpenBIOS under Mednafen the Demo Disc never receives controller data, so recorded inputs cannot be shown to reach the guest (replay qualification 2026-12-07)."},
+      "public_behavior": {"invalid": "unsupported"},
+      "verification": ["contract-test:timeline-blocked-adapters"]
+    },
+    {
+      "id": "xemu.timeline.replay-blocked",
+      "feature": "execution.timeline-seek",
+      "kind": "capability_absent",
+      "targets": ["CORE.AVAIL.1", "TIMELINE.SEEK.EXACT.1"],
+      "scope": {"adapter": "xemu-rust-qmp-gdb", "systems": ["xbox"]},
+      "activation": {"server_composite": "execution.timeline-seek"},
+      "constraints": {"execution.timeline-seek.unavailable_reason": "Replay is not qualified on Xbox (xemu), and a save loads only in the same emulator run (xemu.state-load.same-generation-only); blocked earlier in the 2026-12-07 sprint."},
+      "public_behavior": {"invalid": "unsupported"},
+      "verification": ["contract-test:timeline-blocked-adapters"]
+    },
+    {
+      "id": "ppsspp.timeline.save-load-blocked",
+      "feature": "execution.timeline-seek",
+      "kind": "capability_absent",
+      "targets": ["CORE.AVAIL.1", "TIMELINE.SEEK.EXACT.1"],
+      "scope": {"adapter": "ppsspp-rust-ws", "systems": ["psp"]},
+      "activation": {"server_composite": "execution.timeline-seek"},
+      "constraints": {"execution.timeline-seek.unavailable_reason": "Save/load was blocked on PSP (PPSSPP) earlier in the 2026-12-07 sprint; Timeline is not advertised until the coordinator lifts it."},
+      "public_behavior": {"invalid": "unsupported"},
+      "verification": ["contract-test:timeline-blocked-adapters"]
+    },
+    {
+      "id": "rpcs3.timeline.blocked",
+      "feature": "execution.timeline-seek",
+      "kind": "capability_absent",
+      "targets": ["CORE.AVAIL.1", "TIMELINE.SEEK.EXACT.1"],
+      "scope": {"adapter": "rpcs3", "systems": ["ps3"]},
+      "activation": {"server_composite": "execution.timeline-seek"},
+      "constraints": {"execution.timeline-seek.unavailable_reason": "PS3 (RPCS3) is blocked earlier in the 2026-12-07 sprint (frame step, save/load and replay are not qualified on the Demo Disc)."},
+      "public_behavior": {"invalid": "unsupported"},
+      "verification": ["contract-test:timeline-blocked-adapters"]
     }
   ]
 }

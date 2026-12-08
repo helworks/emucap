@@ -434,6 +434,41 @@
       "id": "ANALYSIS.PROVENANCE.1",
       "category": "observation",
       "expression": "analysis.ok => same(content,base_state,input_lineage,contract_generation)"
+    },
+    {
+      "id": "TIMELINE.FRAME.1",
+      "category": "invariant",
+      "expression": "timeline_frame = frames_advanced_through_timeline_since(timeline_start) and emulator_frame_counter reported_separately and not used_as(timeline_frame)"
+    },
+    {
+      "id": "TIMELINE.RECORD.1",
+      "category": "postcondition",
+      "expression": "timeline_advance(rows).completed => recorded_inputs' = recorded_inputs ++ rows and forall f in (end, end+|rows|]: (f mod checkpoint_interval = 0 => checkpoint(f) at_frame_boundary and recorded_digest(f)) and recorded_register_witness(f) and recorded_digest(end+|rows|) and frozen(after)"
+    },
+    {
+      "id": "TIMELINE.SEEK.EXACT.1",
+      "category": "postcondition",
+      "expression": "timeline_seek(x).completed => x <= recorded_end and loaded = max(checkpoint <= x) and replayed(recorded_inputs[loaded,x)) and state(after) = state_observed_while_recording(x) and frozen(after)"
+    },
+    {
+      "id": "TIMELINE.SEEK.REPEAT.1",
+      "category": "invariant",
+      "expression": "timeline_seek(x).completed and later timeline_seek(x).completed => digest_1 = digest_2"
+    },
+    {
+      "id": "TIMELINE.SEEK.REJECT.1",
+      "category": "invariant",
+      "expression": "(x > recorded_end or not frozen(before) or generation(before) != timeline_generation) => explicit_error and no_emulator_mutation and guest_state(after) = guest_state(before)"
+    },
+    {
+      "id": "TIMELINE.SEEK.DIVERGE.1",
+      "category": "invariant",
+      "expression": "exists f in [loaded, x]: recorded_witness(f) != observed_witness(f) => timeline_seek(x).failed(timeline_divergence) and reports(first such f) and not completed"
+    },
+    {
+      "id": "TIMELINE.CLEANUP.1",
+      "category": "invariant",
+      "expression": "timeline_end or timeline_replaced or stop(timeline_generation) => removed(checkpoints and recorded_inputs in session_dir)"
     }
   ],
   "features": [
@@ -960,6 +995,15 @@
       "temporal_classes": ["T5"],
       "disposition": "consolidate",
       "expectations": ["ANALYSIS.PROVENANCE.1"]
+    },
+    {
+      "id": "execution.timeline-seek",
+      "surface": "public",
+      "methods": ["timeline_start", "timeline_advance", "timeline_seek", "timeline_end"],
+      "route": "debug",
+      "temporal_classes": ["T5"],
+      "disposition": "retain",
+      "expectations": ["TIMELINE.FRAME.1", "TIMELINE.RECORD.1", "TIMELINE.SEEK.EXACT.1", "TIMELINE.SEEK.REPEAT.1", "TIMELINE.SEEK.REJECT.1", "TIMELINE.SEEK.DIVERGE.1", "TIMELINE.CLEANUP.1", "TIME.RESPONSE.1", "TIME.COMPLETE.1", "TIME.GENERATION.1"]
     }
   ]
 }

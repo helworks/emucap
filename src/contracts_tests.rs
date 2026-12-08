@@ -779,3 +779,49 @@ fn xenia_producer_advertisement() {
     let foreign = validate_advertisement(&ad, Some("desmume_nds"), Some("x360"), &methods);
     assert_eq!(foreign.state, "unvalidated");
 }
+
+#[test]
+fn timeline_blocked_adapters() {
+    for (adapter, system, id) in [
+        ("mednafen", "psx", "mednafen.timeline.replay-blocked"),
+        ("xemu-rust-qmp-gdb", "xbox", "xemu.timeline.replay-blocked"),
+        ("ppsspp-rust-ws", "psp", "ppsspp.timeline.save-load-blocked"),
+        ("rpcs3", "ps3", "rpcs3.timeline.blocked"),
+    ] {
+        let active =
+            server_composite_exceptions("execution.timeline-seek", Some(adapter), Some(system));
+        assert_eq!(
+            active.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec![id],
+            "{adapter}/{system}"
+        );
+        let exception = active[0];
+        assert_eq!(exception.kind, "capability_absent");
+        assert!(
+            exception.constraints["execution.timeline-seek.unavailable_reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty())
+        );
+    }
+    for (adapter, system) in [
+        ("melonds", "nds"),
+        ("dolphin-native", "gamecube"),
+        ("mednafen", "ss"),
+        ("vita3k", "psvita"),
+    ] {
+        assert!(
+            server_composite_exceptions("execution.timeline-seek", Some(adapter), Some(system))
+                .is_empty(),
+            "{adapter}/{system}"
+        );
+    }
+}
+
+#[test]
+fn server_composite_exceptions_are_never_adapter_advertised_features() {
+    for exception in &registry().exceptions {
+        if exception.activation.contains_key("server_composite") {
+            assert_eq!(exception.feature, "execution.timeline-seek");
+        }
+    }
+}

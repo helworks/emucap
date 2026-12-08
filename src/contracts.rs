@@ -159,6 +159,31 @@ pub fn advertisement_value(exception_ids: &[&str]) -> Value {
     })
 }
 
+/// Exceptions the server activates for a feature it composes itself from adapter methods
+/// (`activation.server_composite`). Adapters never advertise these; they bind by scope.
+pub fn server_composite_exceptions(
+    feature: &str,
+    adapter: Option<&str>,
+    system: Option<&str>,
+) -> Vec<&'static ContractException> {
+    registry()
+        .exceptions
+        .iter()
+        .filter(|exception| {
+            exception.feature == feature
+                && exception
+                    .activation
+                    .get("server_composite")
+                    .and_then(Value::as_str)
+                    == Some(feature)
+                && adapter == Some(exception.scope.adapter.as_str())
+                && (exception.scope.systems.is_empty()
+                    || system
+                        .is_some_and(|value| exception.scope.systems.iter().any(|s| s == value)))
+        })
+        .collect()
+}
+
 pub fn validate_advertisement(
     advertisement: &ContractAdvertisement,
     adapter: Option<&str>,
