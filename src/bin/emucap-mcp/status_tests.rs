@@ -1966,7 +1966,7 @@ fn timeline_status(
     });
     let mut value = serde_json::json!({
         "connected": true,
-        "memory_batch_capability": {"max_ranges": 1, "max_range_bytes": 16, "max_total_bytes": 16,
+        "memory_batch_capability": {"max_ranges": 2, "max_range_bytes": 16, "max_total_bytes": 32,
             "consistency": "frozen_boundary", "halt_kinds": ["frame_boundary"],
             "windows": [{"memory_type": "ram", "address": 0, "length": 16}]}
     });
@@ -2047,4 +2047,58 @@ fn timeline_blocked_adapters_report_the_server_exception_and_its_reason() {
             .unwrap()
             .contains("PS3")
     );
+}
+
+struct TimelineLink {
+    caps: emucap::live::link::Capabilities,
+}
+
+impl EmulatorLink for TimelineLink {
+    fn capabilities(&self) -> &emucap::live::link::Capabilities {
+        &self.caps
+    }
+
+    fn call(
+        &mut self,
+        _method: &str,
+        _params: serde_json::Value,
+    ) -> Result<serde_json::Value, LinkError> {
+        unreachable!("status enrichment does not call the adapter")
+    }
+}
+
+#[test]
+fn connected_status_admits_the_timeline_from_the_live_memory_batch_capability() {
+    let memory_batch = emucap::live::memory_batch::MemoryBatchCapability::from_hello(
+        &serde_json::json!({"max_ranges": 2, "max_range_bytes": 16, "max_total_bytes": 16,
+            "consistency": "frozen_boundary", "halt_kinds": ["frame_boundary"],
+            "windows": [{"memory_type": "ram", "address": 0, "length": 16}]}),
+        &["ram".to_string()],
+    )
+    .unwrap();
+    let hello = serde_json::json!({"contracts": emucap::contracts::advertisement_value(&[])});
+    let link = TimelineLink {
+        caps: emucap::live::link::Capabilities {
+            protocol_version: 1,
+            methods: TIMELINE_DEPS.iter().map(|m| m.to_string()).collect(),
+            memory_types: vec!["ram".into()],
+            memory_regions: vec![],
+            breakpoint_kinds: vec![],
+            contracts: emucap::contracts::advertisement_from_hello(&hello),
+            recording: None,
+            features: emucap::live::link::FeatureCapabilities {
+                temporal_cancellation: None,
+                memory_batch: Some(memory_batch),
+                execution_speed: None,
+            },
+            identity: EmulatorIdentity {
+                adapter: Some("contract-test".into()),
+                system: Some("test".into()),
+                ..Default::default()
+            },
+        },
+    };
+    let mut value = serde_json::json!({"connected": true});
+    enrich_connected_status(&mut value, &link);
+    assert!(has_method(&value, "timeline_seek"), "{value:#}");
 }

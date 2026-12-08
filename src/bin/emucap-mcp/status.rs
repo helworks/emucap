@@ -998,9 +998,10 @@ pub(crate) fn enrich_connected_status(value: &mut serde_json::Value, link: &dyn 
     enrich_memory_regions(value, &memory_regions);
     enrich_breakpoint_kinds(value, &breakpoint_kinds);
     enrich_debug_selection(value, &identity);
+    // Feature capabilities first: composite admission (timeline) reads memory_batch_capability.
+    enrich_feature_capabilities(value, &link.capabilities().features);
     enrich_contract_status(value, &identity, &contracts);
     enrich_recording_capability(value, recording);
-    enrich_feature_capabilities(value, &link.capabilities().features);
     enrich_link_status(value, port, token.as_deref(), Some(&identity));
     enrich_listener_ports(value, base_port, port);
     enrich_continuity(value, link);
