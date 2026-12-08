@@ -46,6 +46,8 @@ mod status;
 mod stop;
 #[path = "emucap-mcp/temporal.rs"]
 mod temporal;
+#[path = "emucap-mcp/timeline_surface.rs"]
+mod timeline_surface;
 
 #[cfg(test)]
 #[path = "emucap-mcp/tests.rs"]
@@ -86,6 +88,8 @@ struct Emucap {
     control_slot: Arc<tokio::sync::Semaphore>,
     connection: request_ownership::Connection,
     last_full_surface_status: Arc<Mutex<Option<SurfaceStatusCache>>>,
+    /// The server-composed timeline of the current generation, if one was started.
+    timeline: Arc<Mutex<Option<emucap::live::timeline::Timeline>>>,
     tool_router: ToolRouter<Emucap>,
 }
 
@@ -97,6 +101,7 @@ impl Emucap {
             control_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             connection: Default::default(),
             last_full_surface_status: Arc::new(Mutex::new(None)),
+            timeline: Arc::new(Mutex::new(None)),
             tool_router: Self::tool_router(),
         }
     }
@@ -323,7 +328,16 @@ impl Emucap {
     #[tool(description = "Terminate the exact managed launch generation after ownership checks.")]
     async fn stop(&self, Parameters(a): Parameters<StopArgs>) -> CallToolResult {
         let mut link = self.link();
-        boolean_outcome_result(make_stop(&mut *link, &a), "stopped")
+        let mut outcome = make_stop(&mut *link, &a);
+        drop(link);
+        if outcome.get("stopped").and_then(serde_json::Value::as_bool) == Some(true) {
+            if let (Some(ended), Some(object)) =
+                (timeline_surface::end_current(self), outcome.as_object_mut())
+            {
+                object.insert("timeline_ended".into(), ended);
+            }
+        }
+        boolean_outcome_result(outcome, "stopped")
     }
 
     #[tool(description = "Read a byte range from the running game's memory.")]

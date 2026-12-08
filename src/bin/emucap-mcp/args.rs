@@ -1240,3 +1240,35 @@ mod tap_clock_tests {
 fn deser_optional_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     deser_frame_count(d).map(Some)
 }
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TimelineStartArgs {
+    /// Frames between automatic checkpoints (save_state plus state digest). Default 60; bounds
+    /// are in status.contracts.constraints.
+    #[serde(default)]
+    pub(crate) checkpoint_interval: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TimelineAdvanceArgs {
+    /// Inputs to record, one full controller state per frame, in the shared input-movie grammar:
+    /// rows `<offset>:<button>,<button>` (or `<offset>:{"buttons":[...],"axes":{...}}`) with
+    /// offsets dense from 0. Mutually exclusive with frames.
+    #[serde(default)]
+    pub(crate) movie: Option<String>,
+    /// Record this many frames holding `buttons` (empty = no input). Mutually exclusive with movie.
+    #[serde(default)]
+    pub(crate) frames: Option<u64>,
+    /// Buttons held for every frame of a `frames` advance.
+    #[serde(default)]
+    pub(crate) buttons: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TimelineSeekArgs {
+    /// Timeline frame (frames advanced since timeline_start), 0 through the recorded end.
+    pub(crate) frame: u64,
+}

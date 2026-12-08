@@ -7,6 +7,7 @@ use emucap::live::task_entry::{
     RuntimeObservation,
 };
 use emucap::live::tcp;
+use emucap::live::timeline;
 use emucap::live::tools::{self, ToolOutput};
 use sha2::{Digest, Sha256};
 
@@ -272,8 +273,22 @@ pub(crate) fn enrich_contract_status(
             serde_json::json!(step_limit),
         );
     }
+    let timeline_ready = contracts.state == "validated"
+        && timeline_composable(v, identity, &mut contracts, &methods);
     if contracts.state == "validated" {
         add_composite_methods(v, &contracts);
+    }
+    if timeline_ready {
+        if let Some(methods) = v
+            .get_mut("methods")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for method in timeline::METHODS {
+                if !methods.iter().any(|value| value == method) {
+                    methods.push(serde_json::json!(method));
+                }
+            }
+        }
     }
     if let Some(obj) = v.as_object_mut() {
         obj.insert(
@@ -287,6 +302,79 @@ pub(crate) fn enrich_contract_status(
             }),
         );
     }
+}
+
+/// Timeline is composed by this server from frame step, save/load, input and full-state reads.
+/// Scoped server-composite exceptions keep it unadvertised on adapters blocked earlier, and are
+/// reported as active exceptions with their reason. Returns whether the methods are advertised.
+fn timeline_composable(
+    v: &serde_json::Value,
+    identity: &EmulatorIdentity,
+    contracts: &mut emucap::contracts::ContractStatus,
+    raw_methods: &[String],
+) -> bool {
+    let blocked = emucap::contracts::server_composite_exceptions(
+        timeline::FEATURE,
+        identity.adapter.as_deref(),
+        identity.system.as_deref(),
+    );
+    for exception in &blocked {
+        if !contracts.active_exceptions.contains(&exception.id) {
+            contracts.active_exceptions.push(exception.id.clone());
+        }
+        for (key, value) in &exception.constraints {
+            contracts.constraints.insert(key.clone(), value.clone());
+        }
+    }
+    if !blocked.is_empty() {
+        return false;
+    }
+    let frame_step_available = contracts
+        .constraints
+        .get("execution.step.units")
+        .map(|units| {
+            units
+                .as_array()
+                .is_some_and(|units| units.iter().any(|unit| unit == "frames"))
+        })
+        .unwrap_or(true);
+    let ready = frame_step_available
+        && timeline::REQUIRED_METHODS
+            .iter()
+            .all(|required| raw_methods.iter().any(|method| method == required))
+        && v.get("memory_batch_capability")
+            .is_some_and(|value| !value.is_null())
+        && !identity
+            .host_features
+            .iter()
+            .any(|feature| feature == emucap::bundle::snapshot::CAPABILITY);
+    if ready {
+        for (key, value) in [
+            (
+                "execution.timeline-seek.checkpoint_interval_default",
+                serde_json::json!(timeline::DEFAULT_CHECKPOINT_INTERVAL),
+            ),
+            (
+                "execution.timeline-seek.checkpoint_interval_max",
+                serde_json::json!(timeline::MAX_CHECKPOINT_INTERVAL),
+            ),
+            (
+                "execution.timeline-seek.advance_max_frames",
+                serde_json::json!(timeline::MAX_ADVANCE_FRAMES),
+            ),
+            (
+                "execution.timeline-seek.recorded_frames_max",
+                serde_json::json!(timeline::MAX_RECORDED_FRAMES),
+            ),
+            (
+                "execution.timeline-seek.frame_numbering",
+                serde_json::json!(timeline::FRAME_NUMBERING),
+            ),
+        ] {
+            contracts.constraints.insert(key.into(), value);
+        }
+    }
+    ready
 }
 
 fn add_composite_methods(v: &mut serde_json::Value, contracts: &emucap::contracts::ContractStatus) {

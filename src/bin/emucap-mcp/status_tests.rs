@@ -1948,3 +1948,103 @@ fn changed_snapshot_limits_invalidate_the_consumers_cached_capability() {
     );
     assert!(changed.get("snapshot_capability").is_some());
 }
+
+fn timeline_status(
+    adapter: &str,
+    system: &str,
+    exceptions: &[&str],
+    methods: &[&str],
+) -> serde_json::Value {
+    let identity = EmulatorIdentity {
+        adapter: Some(adapter.into()),
+        system: Some(system.into()),
+        ..Default::default()
+    };
+    let methods = methods.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+    let hello = serde_json::json!({
+        "contracts": emucap::contracts::advertisement_value(exceptions)
+    });
+    let mut value = serde_json::json!({
+        "connected": true,
+        "memory_batch_capability": {"max_ranges": 1, "max_range_bytes": 16, "max_total_bytes": 16,
+            "consistency": "frozen_boundary", "halt_kinds": ["frame_boundary"],
+            "windows": [{"memory_type": "ram", "address": 0, "length": 16}]}
+    });
+    enrich_status_value(&mut value, &methods, &[], None);
+    enrich_contract_status(
+        &mut value,
+        &identity,
+        &emucap::contracts::advertisement_from_hello(&hello),
+    );
+    value
+}
+
+const TIMELINE_DEPS: &[&str] = &[
+    "status",
+    "pause",
+    "step",
+    "set_input",
+    "save_state",
+    "load_state",
+    "get_state",
+    "read_memory_batch",
+];
+
+#[test]
+fn timeline_is_advertised_with_its_bounds_when_step_save_load_and_full_reads_compose() {
+    let value = timeline_status("contract-test", "test", &[], TIMELINE_DEPS);
+    for method in emucap::live::timeline::METHODS {
+        assert!(has_method(&value, method), "missing {method}");
+    }
+    let constraints = &value["contracts"]["constraints"];
+    assert_eq!(
+        constraints["execution.timeline-seek.checkpoint_interval_default"],
+        serde_json::json!(60)
+    );
+    assert!(constraints["execution.timeline-seek.frame_numbering"].is_string());
+}
+
+#[test]
+fn timeline_is_absent_without_load_state_or_full_memory_reads() {
+    let without_load: Vec<&str> = TIMELINE_DEPS
+        .iter()
+        .copied()
+        .filter(|m| *m != "load_state")
+        .collect();
+    let value = timeline_status("contract-test", "test", &[], &without_load);
+    assert!(!has_method(&value, "timeline_seek"));
+    assert!(value["contracts"]["constraints"]
+        .get("execution.timeline-seek.checkpoint_interval_default")
+        .is_none());
+
+    let without_batch: Vec<&str> = TIMELINE_DEPS
+        .iter()
+        .copied()
+        .filter(|m| *m != "read_memory_batch")
+        .collect();
+    let value = timeline_status("contract-test", "test", &[], &without_batch);
+    assert!(!has_method(&value, "timeline_start"));
+}
+
+#[test]
+fn timeline_blocked_adapters_report_the_server_exception_and_its_reason() {
+    let mut methods = TIMELINE_DEPS.to_vec();
+    methods.extend(["hello", "screenshot"]);
+    let value = timeline_status(
+        "rpcs3",
+        "ps3",
+        &["rpcs3.execution.instruction-step-absent"],
+        &methods,
+    );
+    assert_eq!(value["contracts"]["state"], "validated");
+    assert!(!has_method(&value, "timeline_start"));
+    assert!(!has_method(&value, "timeline_seek"));
+    let active = value["contracts"]["active_exceptions"].as_array().unwrap();
+    assert!(active.iter().any(|id| id == "rpcs3.timeline.blocked"));
+    assert!(
+        value["contracts"]["constraints"]["execution.timeline-seek.unavailable_reason"]
+            .as_str()
+            .unwrap()
+            .contains("PS3")
+    );
+}

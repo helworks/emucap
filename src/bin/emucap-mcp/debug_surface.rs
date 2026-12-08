@@ -13,9 +13,12 @@ use emucap::live::tools::ToolOutput;
 use crate::args::{
     BreakOnResetArgs, EmptyArgs, ExecutionSpeedArgs, FindPatternArgs, GetTraceArgs, PathArgs,
     ProbeArgs, RecordWindowArgs, ResolveTileArgs, RoutedOperationArgs, SetLayerEnableArgs,
-    SetTraceArgs, WatchRegisterArgs,
+    SetTraceArgs, TimelineAdvanceArgs, TimelineSeekArgs, TimelineStartArgs, WatchRegisterArgs,
 };
-use crate::{analysis_surface, invalid_request_result, recording, tool_output_result, Emucap};
+use crate::{
+    analysis_surface, invalid_request_result, recording, timeline_surface, tool_output_result,
+    Emucap,
+};
 
 const OPERATIONS: &[&str] = &[
     "execution_speed",
@@ -39,6 +42,10 @@ const OPERATIONS: &[&str] = &[
     "set_trace",
     "get_trace",
     "break_on_reset",
+    "timeline_start",
+    "timeline_advance",
+    "timeline_seek",
+    "timeline_end",
 ];
 
 #[cfg(test)]
@@ -157,6 +164,31 @@ pub(crate) fn describe(status: &Value) -> Value {
         status,
         "break_on_reset",
         "Arm or disarm persistent reset-handler observation.",
+    );
+
+    add::<TimelineStartArgs>(
+        &mut operations,
+        status,
+        "timeline_start",
+        "Start a timeline at the current frozen state (timeline frame 0). Frames are counted by emucap from here, not by the emulator. A checkpoint (save_state plus a registers and full-memory digest) is kept every checkpoint_interval frames in the generation's session folder; starting again replaces the previous timeline.",
+    );
+    add::<TimelineAdvanceArgs>(
+        &mut operations,
+        status,
+        "timeline_advance",
+        "Record frames from the end of the timeline: apply each recorded input, step one frame, keep a register witness per frame and a checkpoint at every interval. Requires the guest frozen where the timeline left it at the recording end. Returns frozen with the frame reached and its digest.",
+    );
+    add::<TimelineSeekArgs>(
+        &mut operations,
+        status,
+        "timeline_seek",
+        "Bring the frozen guest to a recorded timeline frame, backward or forward: load the nearest checkpoint at or before it and re-run the recorded inputs frame by frame. Every recorded witness passed is compared; a mismatch fails with timeline_divergence and the frame. Out-of-range or not-frozen requests are rejected without touching the guest. Returns frozen with the digest, checkpoint used, frames re-run and the adapter's load reply.",
+    );
+    add::<EmptyArgs>(
+        &mut operations,
+        status,
+        "timeline_end",
+        "End the timeline and remove its checkpoints and recorded inputs from the session folder.",
     );
 
     let available = status.pointer("/contracts/state").and_then(Value::as_str) == Some("validated");
@@ -304,6 +336,12 @@ pub(crate) async fn execute(
                 Ok(values) => server.break_on_reset(Parameters(values)).await,
                 Err(error) => invalid_request_result(error),
             }
+        }
+        timeline_surface::START
+        | timeline_surface::ADVANCE
+        | timeline_surface::SEEK
+        | timeline_surface::END => {
+            timeline_surface::execute(server, &operation, arguments.arguments)
         }
         _ => invalid_request_result(format!(
             "unknown debug operation: {operation}; call operation=describe"
