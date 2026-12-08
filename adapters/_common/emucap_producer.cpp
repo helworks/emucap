@@ -1112,6 +1112,15 @@ bool Producer::fail_handoff(const std::string& kind, const std::string& message)
 	return handoff_failure_sent_;
 }
 
+bool Producer::reject_handoff(const std::string& kind, const std::string& message) {
+	std::lock_guard<std::mutex> lock(startup_mutex_);
+	if (handoff_failure_sent_ || (handoff_fd_ < 0 && !handoff_serving_)) return false;
+	handoff_reject_kind_ = kind;
+	handoff_reject_message_ = message;
+	log("restart handoff rejected (session kept): %s", message);
+	return true;
+}
+
 void Producer::serve_handoff() {
 	socket_t fd;
 	{
@@ -1165,7 +1174,23 @@ void Producer::serve_handoff() {
 		std::string working = line(ok(handoff_id_, w));
 		if (!send_all(fd, working.data(), working.size())) { alive = false; break; }
 	}
-	if (alive && !quit_) {
+	std::string reject_kind, reject_message;
+	{
+		std::lock_guard<std::mutex> lock(startup_mutex_);
+		reject_kind = handoff_reject_kind_;
+		reject_message = handoff_reject_message_;
+	}
+	if (alive && !quit_ && !reject_kind.empty()) {
+		// The guest is parked frozen at the restored frame in the replayed state: answer the load
+		// with the explicit error and keep serving the session from there.
+		const std::string reply = line(err(handoff_id_, reject_kind.c_str(), reject_message));
+		if (send_all(fd, reply.data(), reply.size())) {
+			int one = 1;
+			setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+			log("%s", "serving the Control connection handed over by a rejected restart_for_load");
+			serve_connection((int)fd);
+		}
+	} else if (alive && !quit_) {
 		Json r = Json::object();
 		r.set("status", Json("completed"));
 		r.set("path", Json(handoff_path_));

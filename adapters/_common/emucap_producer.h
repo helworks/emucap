@@ -318,6 +318,13 @@ public:
 	// the handoff. Returns true once the error reply was sent; false without a pending handoff or
 	// when the connection is gone. The caller still ends the process afterwards.
 	bool fail_handoff(const std::string& kind, const std::string& message);
+	// Restart replay reached the saved frame but the guest differs from the saved state (a replay
+	// divergence): answer the pending load_state with this explicit error and keep the session. The
+	// caller continues exactly as after a validated replay (restore_input_override, entry()); once
+	// the guest is parked frozen at the restored frame the transport sends this error instead of the
+	// completed reply and keeps serving the handed-over connection from that frozen state. Returns
+	// false without a pending handoff.
+	bool reject_handoff(const std::string& kind, const std::string& message);
 	// Read EMUCAP_PRODUCER_HANDOFF without starting the transport (hosts call this before boot to
 	// learn the frame to replay to). start() calls it too.
 	void read_handoff();
@@ -443,6 +450,9 @@ private:
 	bool handoff_failure_sent_ = false;
 	std::string handoff_failure_kind_;
 	std::string handoff_failure_message_;
+	// Guarded by startup_mutex_: reject_handoff's error, sent once the restored guest is parked.
+	std::string handoff_reject_kind_;
+	std::string handoff_reject_message_;
 };
 
 }  // namespace emucap_producer

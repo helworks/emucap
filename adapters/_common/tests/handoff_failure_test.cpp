@@ -1,5 +1,7 @@
 // Producer::fail_handoff: a restarted process that detects a replay divergence answers the pending
 // load_state on the handed-over Control connection with an explicit error code and message.
+// Producer::reject_handoff: the same explicit error, but the session survives: the connection keeps
+// being served from the frozen restored frame.
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -116,12 +118,79 @@ static void no_handoff() {
 	check(!producer.fail_handoff("restore_diverged", "nothing pending"), "without a handoff nothing is sent");
 }
 
+static void send_line(int fd, const char* line) {
+	const size_t size = std::strlen(line);
+	check(::write(fd, line, size) == (ssize_t)size, "request written");
+}
+
+// The host continues exactly as after a validated replay and parks at the restored frame.
+static void park_restored(Producer& producer) {
+	producer.restore_validated_ = true;
+	producer.frozen_ = true;
+	producer.halted_ = true;
+}
+
+static void expect_session_served(Producer& producer, int fd, const char* label) {
+	int working = 0;
+	send_line(fd, "{\"id\":43,\"method\":\"status\",\"params\":{}}\n");
+	const Json status = terminal_reply(fd, working);
+	check(status.get("ok").as_bool(), label);
+	check(status.get("id").as_double() == 43, "the served connection answers the next request");
+	check(producer.connected(), "the connection is still adopted after the rejected load");
+}
+
+static void rejected_while_serving_keeps_session() {
+	TestBackend backend; Producer producer(backend);
+	int pair[2]; check(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair");
+	producer.handoff_fd_ = pair[0]; producer.handoff_id_ = 42; producer.restoring_ = true;
+	std::thread transport([&] { producer.serve_handoff(); });
+	{
+		char chunk[256]; ssize_t n = ::recv(pair[1], chunk, sizeof chunk, MSG_PEEK);
+		check(n > 0, "serving transport sends progress");
+	}
+	check(producer.reject_handoff("restore_diverged", "guest memory digest 1 at frame 9, the savestate has 2"),
+		"reject_handoff accepts a pending handoff");
+	park_restored(producer);
+	int working = 0;
+	expect_failure_reply(terminal_reply(pair[1], working), "rejected handoff fails explicitly");
+	expect_session_served(producer, pair[1], "status after a rejected load is answered on the same connection");
+	producer.quit_ = true;
+	::shutdown(pair[1], SHUT_RDWR);
+	transport.join();
+	::close(pair[1]);
+}
+
+static void rejected_before_transport_keeps_session() {
+	TestBackend backend; Producer producer(backend);
+	int pair[2]; check(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0, "socketpair");
+	producer.handoff_fd_ = pair[0]; producer.handoff_id_ = 42; producer.restoring_ = true;
+	check(producer.reject_handoff("restore_diverged", "guest memory digest 1 at frame 9, the savestate has 2"),
+		"reject_handoff accepts a handoff the transport has not adopted yet");
+	park_restored(producer);
+	std::thread transport([&] { producer.serve_handoff(); });
+	int working = 0;
+	expect_failure_reply(terminal_reply(pair[1], working), "rejected handoff fails explicitly once adopted");
+	expect_session_served(producer, pair[1], "status after a rejected load is answered once adopted");
+	producer.quit_ = true;
+	::shutdown(pair[1], SHUT_RDWR);
+	transport.join();
+	::close(pair[1]);
+}
+
+static void reject_without_handoff() {
+	TestBackend backend; Producer producer(backend);
+	check(!producer.reject_handoff("restore_diverged", "nothing pending"), "without a handoff nothing is rejected");
+}
+
 int main() {
 	std::signal(SIGALRM, on_alarm);
 	alarm(60);
 	pending_before_transport();
 	while_serving();
 	no_handoff();
+	rejected_while_serving_keeps_session();
+	rejected_before_transport_keeps_session();
+	reject_without_handoff();
 	std::printf("handoff failure: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }
