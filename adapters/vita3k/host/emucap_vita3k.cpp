@@ -216,6 +216,26 @@ public:
                 if (pending) g_journal.push_back(std::move(*pending));
                 return true;
 			}});
+		// Fixed batch windows for the full-memory state digest, declared by the operator for the
+		// running title. Parsed once here, so hello and status advertise the same windows from
+		// the first reply, also in a restart-replay process (it inherits the environment). Only
+		// under the controlled scheduler, where a frozen stop is one global boundary. A window
+		// read fails unless every page of the span is allocated: no partial or zero-filled reads.
+		if (emucap_vita::scheduler().enabled()
+			&& emucap_vita::parse_windows(std::getenv("EMUCAP_VITA3K_BATCH_WINDOWS"),
+				emuenv_.mem.host_page_size, windows_, batch_error_)) {
+			for (const auto& w : windows_) {
+				char name[16];
+				std::snprintf(name, sizeof name, "ram_%08x", w.base);
+				regions_.push_back({name, w.size, false, true,
+					[this, w](uint64_t a, uint8_t* out, size_t n) {
+						return emucap_vita::read_window(w, a, out, n, emuenv_.mem.host_page_size,
+							[&](uint32_t begin, uint32_t end) { return is_valid_addr_range(emuenv_.mem, begin, end); },
+							[&](uint32_t address) { return Ptr<uint8_t>(Address(address)).get(emuenv_.mem); });
+					},
+					nullptr});
+			}
+		}
 	}
 
 	std::string system() const override { return "psvita"; }
@@ -351,6 +371,12 @@ public:
 		notes.set("frames", Json(emucap_vita::scheduler().enabled() ? "experimental virtual vblank scheduler; full replay determinism requires runtime verification" : "host-paced vblank; frame contents are not repeatable"));
 		notes.set("frozen", Json("a frozen stop parks the vblank thread and pauses every guest kernel thread"));
 		notes.set("savestates", Json(replay_enabled() ? "experimental restart replay; load validates allocated RAM, all ARM/VFP/TLS contexts, virtual time, held inputs and image before success" : "disabled pending runtime replay verification"));
+		if (!batch_error_.empty())
+			notes.set("memory_batch", Json("no batch windows: invalid EMUCAP_VITA3K_BATCH_WINDOWS: " + batch_error_));
+		else if (!windows_.empty())
+			notes.set("memory_batch", Json("read_memory_batch windows ram_<base> are fixed guest ranges declared for this title (EMUCAP_VITA3K_BATCH_WINDOWS); a read fails while any page of the span is unallocated; guest memory outside them is not in the batch digest"));
+		else
+			notes.set("memory_batch", Json(emucap_vita::scheduler().enabled() ? "no batch windows declared (EMUCAP_VITA3K_BATCH_WINDOWS): Vita allocations change during play" : "batch reads need the controlled scheduler"));
 		notes.set("screenshot", Json("last presented OpenGL frame (960x544 window)"));
 		hello.set("capability_notes", notes);
 	}
@@ -359,6 +385,8 @@ private:
 	EmuEnvState& emuenv_;
 	std::string content_;
 	std::vector<Region> regions_;
+	std::vector<emucap_vita::Window> windows_;
+	std::string batch_error_;
 };
 
 std::unique_ptr<VitaBackend> g_backend;

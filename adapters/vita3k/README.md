@@ -35,6 +35,16 @@ The following defaults are installed in the managed wrapper:
 Setting either variable to `0` explicitly opts out of its feature. Legacy scheduling is
 nonrepeatable and has no controlled start or restart states.
 
+- `EMUCAP_VITA3K_BATCH_WINDOWS="base+size[,base+size...]"` (optional, controlled scheduler only):
+  fixed guest ranges the operator declares for the running title. Each becomes a read-only
+  `read_memory_batch` window `ram_<base hex>` in `memory_batch_capability`, which makes the
+  server Timeline available. Windows are 4-KiB aligned, above the null guard, below 4 GiB and
+  disjoint; one malformed item rejects the whole declaration (no windows, reason in
+  `capability_notes.memory_batch`). A window read fails while any page of the span is
+  unallocated, so windows must be ranges that stay allocated from the frame where the timeline
+  starts; guest memory outside them is not in a batch digest. Without the variable there are
+  no windows: Vita allocations change during play, and the windows are fixed at connection.
+
 ## Execution and state
 
 One guest owner covers Dynarmic execution and HLE, with Vita priority and stable turn/UID ties.
