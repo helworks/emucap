@@ -216,26 +216,6 @@ public:
                 if (pending) g_journal.push_back(std::move(*pending));
                 return true;
 			}});
-		// Fixed batch windows for the full-memory state digest, declared by the operator for the
-		// running title. Parsed once here, so hello and status advertise the same windows from
-		// the first reply, also in a restart-replay process (it inherits the environment). Only
-		// under the controlled scheduler, where a frozen stop is one global boundary. A window
-		// read fails unless every page of the span is allocated: no partial or zero-filled reads.
-		if (emucap_vita::scheduler().enabled()
-			&& emucap_vita::parse_windows(std::getenv("EMUCAP_VITA3K_BATCH_WINDOWS"),
-				emuenv_.mem.host_page_size, windows_, batch_error_)) {
-			for (const auto& w : windows_) {
-				char name[16];
-				std::snprintf(name, sizeof name, "ram_%08x", w.base);
-				regions_.push_back({name, w.size, false, true,
-					[this, w](uint64_t a, uint8_t* out, size_t n) {
-						return emucap_vita::read_window(w, a, out, n, emuenv_.mem.host_page_size,
-							[&](uint32_t begin, uint32_t end) { return is_valid_addr_range(emuenv_.mem, begin, end); },
-							[&](uint32_t address) { return Ptr<uint8_t>(Address(address)).get(emuenv_.mem); });
-					},
-					nullptr});
-			}
-		}
 	}
 
 	std::string system() const override { return "psvita"; }
@@ -366,6 +346,29 @@ public:
 	std::vector<std::string> active_exceptions() const override {
 		return {"vita3k.execution.instruction-step-absent", "vita3k.input-hold.port-zero-only"};
 	}
+	// Fixed batch windows for the full-memory state digest, declared by the operator for the
+	// running title. Called once by emucap_vita3k_start before the producer starts, so hello
+	// and status advertise the same windows from the first reply, also in a restart-replay
+	// process (it inherits the environment). Only under the controlled scheduler, where a
+	// frozen stop is one global boundary. A window read fails unless every page of the span
+	// is allocated: no partial or zero-filled reads.
+	void declare_batch_windows() {
+		if (emucap_vita::scheduler().enabled()
+			&& emucap_vita::parse_windows(std::getenv("EMUCAP_VITA3K_BATCH_WINDOWS"),
+				emuenv_.mem.host_page_size, windows_, batch_error_)) {
+			for (const auto& w : windows_) {
+				char name[16];
+				std::snprintf(name, sizeof name, "ram_%08x", w.base);
+				regions_.push_back({name, w.size, false, true,
+					[this, w](uint64_t a, uint8_t* out, size_t n) {
+						return emucap_vita::read_window(w, a, out, n, emuenv_.mem.host_page_size,
+							[&](uint32_t begin, uint32_t end) { return is_valid_addr_range(emuenv_.mem, begin, end); },
+							[&](uint32_t address) { return Ptr<uint8_t>(Address(address)).get(emuenv_.mem); });
+					},
+					nullptr});
+			}
+		}
+	}
 	void extend_hello(Json& hello) const override {
 		Json notes = Json::object();
 		notes.set("frames", Json(emucap_vita::scheduler().enabled() ? "experimental virtual vblank scheduler; full replay determinism requires runtime verification" : "host-paced vblank; frame contents are not repeatable"));
@@ -471,6 +474,7 @@ void emucap_vita3k_start(EmuEnvState& emuenv) {
     if (emucap_vita::scheduler().enabled()) g_emucap_ctrl_engaged.store(true);
 	const char* content = std::getenv("EMUCAP_CONTENT");
 	g_backend = std::make_unique<VitaBackend>(emuenv, content ? content : "");
+	g_backend->declare_batch_windows();
 	g_producer = std::make_unique<emucap_producer::Producer>(*g_backend);
     const char* replay=std::getenv("EMUCAP_VITA3K_REPLAY");
     if(replay && *replay && replay_enabled()) {
