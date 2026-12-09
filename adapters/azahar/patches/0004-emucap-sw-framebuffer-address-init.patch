@@ -1,0 +1,21 @@
+diff --git a/src/video_core/renderer_software/sw_framebuffer.h b/src/video_core/renderer_software/sw_framebuffer.h
+index 55d7276..53826af 100644
+--- a/src/video_core/renderer_software/sw_framebuffer.h
++++ b/src/video_core/renderer_software/sw_framebuffer.h
+@@ -50,9 +50,14 @@ public:
+ private:
+     Memory::MemorySystem& memory;
+     const Pica::FramebufferRegs& regs;
+-    PAddr color_addr;
++    // emucap: start from address 0 with null buffers. Bind() refreshes a buffer pointer only when
++    // the PICA address differs from the cached one, so an indeterminate initial address that
++    // equals the register value left the pointer null. A state load (or reset) recreates the GPU
++    // and this object in memory just freed by the previous one, so a fresh Framebuffer could
++    // inherit the old address and write depth through a null pointer.
++    PAddr color_addr{};
+     u8* color_buffer{};
+-    PAddr depth_addr;
++    PAddr depth_addr{};
+     u8* depth_buffer{};
+ };
+ 

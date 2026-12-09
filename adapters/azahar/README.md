@@ -31,6 +31,11 @@ Patches (applied to the work tree only):
   ECC/RSA nonces come from fixed-seed AES-OFB generators instead of the host entropy pool; the
   emulator host-tick SVC reports emulated time; and the savestate drain of pending async work is
   bounded by emulated loop iterations instead of 5 s of host time.
+- `0004-emucap-sw-framebuffer-address-init.patch`: the software renderer's framebuffer starts with
+  color and depth address 0. A state load or reset recreates the GPU, and the new framebuffer
+  could reuse the old one's memory with its last addresses, so `Bind()` never fetched the buffer
+  pointers and the first depth write after a load from before the 3D scene crashed (SIGSEGV in
+  `SwRenderer::Framebuffer::SetDepth`).
 
 ## Machine files
 
