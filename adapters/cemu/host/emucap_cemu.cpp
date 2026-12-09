@@ -117,6 +117,22 @@ bool apply(const LoggedInput& input) {
 	return input.kind == 1 && write_guest(input.value, input.data.data(), input.data.size());
 }
 
+constexpr uint32_t kMem1Base = 0xF4000000u, kMem1Size = 0x02000000u;  // 32 MiB
+constexpr uint32_t kMem2Base = 0x10000000u, kMem2Size = 0x40000000u;  // 1 GiB
+
+// A read-only window over [base, base + size) of the guest effective address space, addressed
+// from 0. The whole requested span must be mapped; no partial or zero-filled reads.
+Region fixed_window(const char* name, uint32_t base, uint32_t size) {
+	auto read = [base, size](uint64_t a, uint8_t* out, size_t n) {
+		if (n == 0 || a >= size || n > size - a) return false;
+		const uint32_t va = base + (uint32_t)a;
+		if (!memory_isAddressRangeAccessible((MPTR)va, (uint32)n)) return false;
+		std::memcpy(out, memory_getPointerFromVirtualOffset(va), n);
+		return true;
+	};
+	return {name, size, false, true, read, nullptr};
+}
+
 // Guest memory digest (FNV-1a over 64-bit words of every accessible MiB of MEM2 and MEM1).
 uint64_t guest_digest() {
 	uint64_t h = 1469598103934665603ull;
@@ -172,6 +188,17 @@ public:
 		};
 		// The Wii U guest effective address space (MEM2 at 0x10000000.., MEM1 at 0xF4000000..).
 		regions_.push_back({"vm", 1ull << 32, true, false, read, write});
+		// Fixed batch windows for the full-memory state digest: MEM1 and MEM2, the same ranges the
+		// restart-replay digest covers (guest_digest). Cemu maps both in full for the running title
+		// (memory_mapForCurrentTitle) before the controlled start and never remaps them while it
+		// runs, so every offset is readable at every frozen stop; a read of an unmapped range
+		// still fails instead of returning zeros. Only in the deterministic mode, where a frozen
+		// stop is one global boundary (the GPU parked at the swap, the CPU scheduler waiting).
+		// Read-only: writes go through "vm", which journals them for restart replay.
+		if (emucap_det_enabled()) {
+			regions_.push_back(fixed_window("mem1", kMem1Base, kMem1Size));
+			regions_.push_back(fixed_window("mem2", kMem2Base, kMem2Size));
+		}
 	}
 
 	std::string system() const override { return "wiiu"; }
@@ -304,6 +331,8 @@ public:
 		} else {
 			notes.set("savestates", Json("only in the deterministic mode"));
 		}
+		if (emucap_det_enabled())
+			notes.set("memory_batch", Json("read_memory_batch windows mem1 (32 MiB at 0xF4000000) and mem2 (1 GiB at 0x10000000), read-only, mapped in full for the whole run; other guest areas (code/RPL loader, FG bucket, tiling aperture, shared, overlay, locked caches) are only in vm, which is not a batch window"));
 		notes.set("screenshot", Json("TV output read back from the OpenGL renderer before the swap"));
 		notes.set("input", Json("Wii U GamePad (VPAD channel 0)"));
 		hello.set("capability_notes", notes);

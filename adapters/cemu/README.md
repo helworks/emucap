@@ -95,6 +95,14 @@ None for unencrypted homebrew (`.wuhb`, `.rpx`). Encrypted titles need the opera
 - Buttons: `a b x y left right up down zl zr l r plus minus` (Wii U GamePad, port 0).
 - Memory: `vm`, the guest effective address space (MEM2 at 0x10000000, MEM1 at 0xF4000000);
   inaccessible ranges fail.
+- Batch reads (deterministic mode): `read_memory_batch` and `memory_batch_capability` expose two
+  fixed read-only windows, `mem1` (32 MiB at 0xF4000000) and `mem2` (1 GiB at 0x10000000), the
+  same ranges the restart-replay digest covers. Cemu maps both in full for the running title and
+  never remaps them, so they are readable at every frozen stop from the controlled start; a read
+  of an unmapped span still fails. The other guest areas (module text, RPL loader, FG bucket,
+  tiling aperture, shared area, overlay, locked caches) are only in `vm` and are not part of a
+  batch digest. These windows make the server Timeline available; one full digest reads
+  1,056 MiB in 16,896 requests of 64 KiB.
 - `screenshot` is the TV output read back before the swap.
 
 Native checks: `bash adapters/cemu/tests/test-cpu.sh`,
